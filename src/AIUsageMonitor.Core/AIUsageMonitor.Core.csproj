@@ -5,6 +5,8 @@
     <RootNamespace>AIUsageMonitor.Core</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="AIUsageMonitor" />
     <InternalsVisibleTo Include="AIUsageMonitor.Tests" />
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
   </ItemGroup>
 </Project>

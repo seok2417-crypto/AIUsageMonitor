@@ -1,6 +1,6 @@
 # 제3자 고지 (Third-party notices)
 
-AIUsageMonitor는 외부 오픈소스 코드를 복사하거나 포함하지 않습니다. 실행 파일에는 다음 런타임이 포함됩니다.
+AIUsageMonitor에 포함된 런타임, 라이브러리 및 차용한 로직의 고지입니다.
 
 ## .NET Runtime / Windows Desktop Runtime (WPF, Windows Forms)
 
@@ -11,10 +11,62 @@ AIUsageMonitor는 외부 오픈소스 코드를 복사하거나 포함하지 않
 ## 참고만 한 자료 (코드 미포함)
 
 - CodexBar (https://github.com/steipete/CodexBar) — 제공자별 한도 구간·캐시·초기화 처리 방식을 설계 참고로만 검토했습니다.
-- ccusage (https://github.com/ccusage/ccusage) — 로컬 기록과 구독 한도가 다르다는 점을 참고했습니다. 의존성으로 포함하지 않았습니다.
 - ansonliam/AIUsageMonitor (https://github.com/ansonliam/AIUsageMonitor) — 이름이 같은 별개 프로젝트이며 코드를 사용하지 않았습니다.
 
 ## 연결하는 외부 프로그램
 
 - Codex(OpenAI)의 `codex app-server`를 사용자 PC에 설치된 그대로 실행해 공식 프로토콜로 통신합니다. Codex 자체는 이 프로그램에 포함되지 않습니다.
 - Claude Code(Anthropic)의 상태줄(statusLine) 기능으로 전달되는 데이터를 기록합니다. Claude Code 자체는 이 프로그램에 포함되지 않습니다.
+
+## ccusage / ZstdSharp.Port
+
+- [ccusage](https://github.com/ccusage/ccusage)의 Codex 사용량·분기 재생 및 Claude Code 중복 제거 규칙 일부를 C#으로 옮겼습니다. Windows 빌드는 ccusage 실행 파일에 의존하지 않습니다.
+- [ZstdSharp.Port 0.8.8](https://www.nuget.org/packages/ZstdSharp.Port/0.8.8)은 Codex의 Zstandard 압축 로그를 읽는 데 사용합니다.
+
+### ccusage
+
+MIT License
+
+Copyright (c) 2025 ryoppippi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+### ZstdSharp.Port
+
+MIT License
+
+Copyright (c) 2021 Oleg Stepanischev
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

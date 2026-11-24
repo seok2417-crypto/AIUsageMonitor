@@ -47,6 +47,7 @@ public sealed class ScreenshotRunner
                 var t = theme == AppTheme.Light ? "light" : "dark";
                 foreach (var (w, h) in new[] { (1040, 720), (760, 560) })
                 {
+                    _main.ShowPage("overview");
                     _main.WindowState = WindowState.Normal;
                     _main.Width = w; _main.Height = h;
                     _app.RenderAll();
@@ -57,6 +58,10 @@ public sealed class ScreenshotRunner
                         Save(_main.Content as FrameworkElement, $"dashboard-{t}-{w}x{h}-150.png", 1.5);
                         Save(_main.Content as FrameworkElement, $"dashboard-{t}-{w}x{h}-200.png", 2.0);
                     }
+                    _main.ShowPage("tokens");
+                    await _main.TokensPage.RefreshAsync();
+                    await Settle();
+                    Save(_main.Content as FrameworkElement, $"tokens-{t}-{w}x{h}-100.png", 1.0);
                 }
                 foreach (var page in new[] { "settings", "alerts" })
                 {

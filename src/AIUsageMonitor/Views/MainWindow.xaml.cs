@@ -26,6 +26,7 @@ public partial class MainWindow : Window
     {
         _app = app;
         InitializeComponent();
+        TokensPage.Configure(app.IsDevSimulation);
         Cards.ItemsSource = app.Cards;
         Resets.ItemsSource = app.Resets;
         AlertHistoryList.ItemsSource = app.AlertHistoryView;
@@ -34,8 +35,8 @@ public partial class MainWindow : Window
         Cards.SizeChanged += (_, _) => UpdateColumns();
         Loaded += (_, _) => { UpdateColumns(); NativeUi.ApplyWindowFrame(this, _app.IsDarkTheme); };
         StateChanged += (_, _) => OnStateChanged();
-        InputBindings.Add(new KeyBinding(new RelayCommand(() => _app.RefreshNow()), Key.R, ModifierKeys.Control));
-        InputBindings.Add(new KeyBinding(new RelayCommand(() => _app.RefreshNow()), Key.F5, ModifierKeys.None));
+        InputBindings.Add(new KeyBinding(new RelayCommand(RefreshCurrentPage), Key.R, ModifierKeys.Control));
+        InputBindings.Add(new KeyBinding(new RelayCommand(RefreshCurrentPage), Key.F5, ModifierKeys.None));
         LoadSettingsToUi();
     }
 
@@ -58,13 +59,14 @@ public partial class MainWindow : Window
 
     public void ShowPage(string page)
     {
-        (page switch { "alerts" => NavAlerts, "settings" => NavSettings, _ => NavOverview }).IsChecked = true;
+        (page switch { "tokens" => NavTokens, "alerts" => NavAlerts, "settings" => NavSettings, _ => NavOverview }).IsChecked = true;
     }
 
     void Nav_Checked(object sender, RoutedEventArgs e)
     {
         if (OverviewPage == null) return;
         OverviewPage.Visibility = NavOverview.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        TokensPage.Visibility = NavTokens.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         AlertsPage.Visibility = NavAlerts.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         SettingsPage.Visibility = NavSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         if (NavSettings.IsChecked == true) LoadSettingsToUi();
@@ -104,6 +106,11 @@ public partial class MainWindow : Window
     }
 
     void Refresh_Click(object sender, RoutedEventArgs e) => _app.RefreshNow();
+    void RefreshCurrentPage()
+    {
+        if (NavTokens.IsChecked == true) _ = TokensPage.RefreshAsync();
+        else _app.RefreshNow();
+    }
 
     void OnAnyButtonClick(object sender, RoutedEventArgs e)
     {
@@ -131,7 +138,11 @@ public partial class MainWindow : Window
             Hide();
             _app.OnDashboardHidden();
         }
-        else _claudeLogin?.Dispose();
+        else
+        {
+            TokensPage.Stop();
+            _claudeLogin?.Dispose();
+        }
         base.OnClosing(e);
     }
 

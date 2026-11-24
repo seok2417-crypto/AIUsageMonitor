@@ -31,6 +31,7 @@
         </StackPanel>
         <StackPanel>
           <RadioButton x:Name="NavOverview" Style="{StaticResource NavItem}" Tag="&#xE80F;" Content="개요" IsChecked="True" GroupName="nav" Checked="Nav_Checked" />
+          <RadioButton x:Name="NavTokens" Style="{StaticResource NavItem}" Tag="&#xE9D2;" Content="토큰 통계" GroupName="nav" Checked="Nav_Checked" />
           <RadioButton x:Name="NavAlerts" Style="{StaticResource NavItem}" Tag="&#xEA8F;" Content="알림" GroupName="nav" Checked="Nav_Checked" />
           <RadioButton x:Name="NavSettings" Style="{StaticResource NavItem}" Tag="&#xE713;" Content="설정" GroupName="nav" Checked="Nav_Checked" />
         </StackPanel>
@@ -117,6 +118,8 @@
           <TextBlock x:Name="FooterText" Style="{StaticResource Tertiary}" Margin="10,14,10,0" TextWrapping="Wrap" />
         </StackPanel>
       </ScrollViewer>
+
+      <v:TokenStatisticsView x:Name="TokensPage" Grid.Row="1" Visibility="Collapsed" />
 
       <!-- 알림 -->
       <ScrollViewer x:Name="AlertsPage" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Focusable="False">

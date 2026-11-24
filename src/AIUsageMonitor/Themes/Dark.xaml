@@ -5,6 +5,10 @@
   <SolidColorBrush x:Key="CardBg" Color="#212429" />
   <SolidColorBrush x:Key="CardBorder" Color="#2F333A" />
   <SolidColorBrush x:Key="Divider" Color="#30343B" />
+  <SolidColorBrush x:Key="TokenInput" Color="#81A7FF" />
+  <SolidColorBrush x:Key="TokenOutput" Color="#AF92FA" />
+  <SolidColorBrush x:Key="TokenCacheRead" Color="#4CCC9F" />
+  <SolidColorBrush x:Key="TokenCacheWrite" Color="#F5A260" />
   <SolidColorBrush x:Key="TextPrimary" Color="#ECEEF1" />
   <SolidColorBrush x:Key="TextSecondary" Color="#AEB5BF" />
   <SolidColorBrush x:Key="TextTertiary" Color="#8D95A0" />
