@@ -1,0 +1,353 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using AIUsageMonitor.Core;
+using AIUsageMonitor.Core.Parsing;
+
+namespace AIUsageMonitor.Services;
+
+/// <summary>
+/// Claude 구독 한도 수집.
+/// 기본: 공식 Claude Code 상태줄(<c>rate_limits</c>)을 브리지가 기록한 파일을 읽는다(Claude Code 사용 중에만 갱신).
+/// 선택: 사용자가 켠 경우에만 Claude Code CLI 로그인으로 사용량 엔드포인트를 읽기 전용 조회한다(토큰 갱신·저장 안 함).
+/// </summary>
+/// <summary>Claude 로그인 문제 알림을 한 번만 보낸다. 연장 중에는 기다리고, 정상으로 돌아오면 다시 알릴 수 있게 초기화한다.</summary>
+internal sealed class ClaudeAuthAlertGate
+{
+    bool _notified;
+
+    public bool ShouldNotify(ClaudeCollector.AuthState state, string? problem)
+    {
+        if (state == ClaudeCollector.AuthState.Healthy) { _notified = false; return false; }
+        if (state != ClaudeCollector.AuthState.Failed || problem == null || _notified) return false;
+        _notified = true;
+        return true;
+    }
+}
+
+public sealed class ClaudeCollector : IUsageCollector
+{
+    internal enum AuthState { Unknown, Refreshing, Healthy, Failed }
+    readonly Func<AppSettings> _settings;
+    readonly FileSystemWatcher? _watcher;
+    readonly HttpClient _http;
+    (DateTime stamp, AccountInfo? acc) _accountCache;
+    readonly ITokenRefresher? _keeper;
+    readonly Func<DateTimeOffset> _now = () => DateTimeOffset.UtcNow;
+    readonly Func<AccountInfo?, CancellationToken, Task<CollectResult>>? _directQuery;
+    readonly Func<AccountInfo?, CollectResult>? _bridgeQuery;
+    readonly Func<AccountInfo?>? _accountQuery;
+    readonly Func<ClaudeLogin> _readLogin = ClaudeLogin.Read;
+    /// <summary>원격 백오프·인증 상태를 직접 조회 결과와 연장 완료(다른 스레드)가 함께 바꾸므로 묶어서 갱신한다.</summary>
+    readonly object _remoteLock = new();
+    DateTimeOffset? _nextDirectRetryUtc;
+    CollectResult? _lastDirectFailure;
+    CollectResult? _lastDirectSuccess;
+    int _directFailures;
+    string? _failedCredential;
+    /// <summary>쓸 수 있는 토큰으로 끝난 연장 횟수. 연장 전 토큰으로 받은 인증 오류를 가려내는 데 쓴다.</summary>
+    int _authRenewals;
+
+    internal ClaudeCollector(Func<AppSettings> settings, Func<AccountInfo?, CancellationToken, Task<CollectResult>> directQuery,
+        Func<AccountInfo?, CollectResult> bridgeQuery, Func<DateTimeOffset> now, Func<AccountInfo?>? accountQuery = null,
+        ITokenRefresher? keeper = null, Func<ClaudeLogin>? readLogin = null)
+    {
+        _settings = settings;
+        _directQuery = directQuery;
+        _bridgeQuery = bridgeQuery;
+        _accountQuery = accountQuery;
+        _now = now;
+        _keeper = keeper;
+        _readLogin = readLogin ?? (() => new ClaudeLogin());
+        if (_keeper != null) _keeper.AttemptFinished += (_, o) => OnRenewalFinished(o);
+        _http = new HttpClient();
+    }
+
+    public ClaudeCollector(Func<AppSettings> settings, ClaudeTokenKeeper? keeper = null)
+    {
+        _settings = settings;
+        _keeper = keeper;
+        // 연장 완료는 상태줄 변경(로컬 재확인)과 다른 경로로 알린다: 인증 상태를 정리하고 원격 재확인을 요청한다.
+        if (_keeper != null) _keeper.AttemptFinished += (_, o) => OnRenewalFinished(o);
+        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+        _http.DefaultRequestHeaders.UserAgent.ParseAdd("AIUsageMonitor/1.0");
+        try
+        {
+            _watcher = new FileSystemWatcher(AppPaths.DataDir, Path.GetFileName(AppPaths.ClaudeBridge))
+            {
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
+                EnableRaisingEvents = true,
+            };
+            _watcher.Changed += (_, _) => NotifyBridgeChanged();
+            _watcher.Created += (_, _) => NotifyBridgeChanged();
+            _watcher.Renamed += (_, _) => NotifyBridgeChanged();
+        }
+        catch (Exception ex) { Log.Warn($"브리지 파일 감시 실패: {ex.GetType().Name}"); }
+    }
+
+    public ProviderId Provider => ProviderId.Claude;
+    public bool SupportsPolling => true;
+    public event EventHandler? DataMayHaveChanged;
+    /// <summary>로그인 연장이 쓸 수 있는 토큰으로 끝나 원격 조회로 인증을 다시 확인해야 할 때.</summary>
+    public event EventHandler? RemoteRecheckRequested;
+
+    /// <summary>상태줄 기록 파일이 바뀜(감시자는 로컬 재확인만 한다).</summary>
+    internal void NotifyBridgeChanged() => DataMayHaveChanged?.Invoke(this, EventArgs.Empty);
+
+    /// <summary>원격 조회를 다시 해도 되는 시각(Retry-After·백오프). 연장 완료 재확인도 이 시각을 지킨다.</summary>
+    internal DateTimeOffset? RemoteRetryUtc { get { lock (_remoteLock) return _nextDirectRetryUtc; } }
+
+    // Manual refresh and the scheduler both check this before applying a retry deadline.
+    internal bool CheckForNewLogin()
+    {
+        if (!_settings().ClaudeDirectQuery) return false;
+        lock (_remoteLock)
+        {
+            if (_lastDirectFailure?.Error != CollectErrorKind.AuthRequired || _nextDirectRetryUtc is null) return false;
+            var login = _readLogin();
+            if (!login.HasUsableAccess(_now()) || CredentialKey(login) == _failedCredential) return false;
+            _authRenewals++;
+            _nextDirectRetryUtc = null;
+            _directFailures = 0;
+            return true;
+        }
+    }
+
+    static string? CredentialKey(ClaudeLogin login) => string.IsNullOrWhiteSpace(login.AccessToken) ? null :
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(login.AccessToken)));
+
+    /// <summary>
+    /// 연장 결과 반영. 토큰이 갱신됐거나 아직 유효하면 인증 오류로 생긴 백오프만 풀고(429 Retry-After는 유지)
+    /// 원격 재확인을 요청한다. 연장에 실패하면 "연장 중"을 바로 "실패"로 바꿔 알림이 다음 조회까지 밀리지 않게 한다.
+    /// </summary>
+    internal void OnRenewalFinished(ClaudeTokenKeeper.Outcome outcome)
+    {
+        var usable = outcome.Refreshed || outcome.ExpiresAfter > _now();
+        bool recheck;
+        lock (_remoteLock)
+        {
+            if (usable)
+            {
+                _authRenewals++;
+                if (_lastDirectFailure?.Error == CollectErrorKind.AuthRequired) { _nextDirectRetryUtc = null; _directFailures = 0; }
+            }
+            else if (DirectAuthState == AuthState.Refreshing) DirectAuthState = AuthState.Failed;
+            recheck = usable && DirectAuthState is AuthState.Refreshing or AuthState.Failed;
+        }
+        Log.Info($"Claude 로그인 연장 결과 반영: 사용 가능={usable}, 재확인={recheck}");
+        if (recheck) RemoteRecheckRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>
+    /// 직접 조회가 켜져 있는데 로그인 문제로 조회하지 못하는 상태의 안내 문구(정상이면 null).
+    /// 상태줄 기록으로 화면이 대체되더라도 알림을 보낼 수 있도록 따로 보관한다.
+    /// </summary>
+    public string? DirectQueryProblem { get; private set; }
+    internal AuthState DirectAuthState { get; private set; }
+
+    public static bool IsStatuslineLinked()
+    {
+        try
+        {
+            if (!File.Exists(AppPaths.ClaudeSettings)) return false;
+            var text = File.ReadAllText(AppPaths.ClaudeSettings);
+            string? saved = null;
+            try { saved = ClaudeLinkService.ReadActive(AppPaths.ClaudeSettings, AppPaths.ClaudeOriginalStatusLine, text)?.Command; }
+            catch (Exception ex) when (ex is JsonException or IOException) { }
+            return ClaudeStatuslineLink.IsLinked(text, AppPaths.ExePath, saved);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>연동 명령이 현재 실행 파일 경로와 다르거나(파일 이동) 이전 명령 형식이면 재연동이 필요하다.</summary>
+    public static bool IsLinkPathCurrent()
+    {
+        try
+        {
+            var cmd = ClaudeStatuslineLink.CurrentCommand(File.ReadAllText(AppPaths.ClaudeSettings));
+            return ClaudeStatuslineLink.IsOurCommand(cmd, AppPaths.ExePath) && ClaudeStatuslineLink.IsPortableCommand(cmd);
+        }
+        catch { return false; }
+    }
+
+    AccountInfo? ReadAccount()
+    {
+        try
+        {
+            var path = AppPaths.ClaudeGlobalConfig;
+            if (!File.Exists(path)) return null;
+            var stamp = File.GetLastWriteTimeUtc(path);
+            if (_accountCache.stamp == stamp) return _accountCache.acc;
+            var acc = ClaudeParsers.ParseClaudeAccount(File.ReadAllText(path));
+            _accountCache = (stamp, acc);
+            return acc;
+        }
+        catch (Exception ex) { Log.Warn($"Claude 계정 프로필 읽기 실패: {ex.GetType().Name}"); return null; }
+    }
+
+    public Task<CollectResult> CollectAsync(CancellationToken ct) => CollectAsync(ct, localOnly: false);
+
+    internal Task<CollectResult> CollectLocalAsync(CancellationToken ct) => CollectAsync(ct, localOnly: true);
+
+    async Task<CollectResult> CollectAsync(CancellationToken ct, bool localOnly)
+    {
+        var account = _accountQuery != null ? _accountQuery() : _bridgeQuery != null ? null : await Task.Run(ReadAccount, ct);
+        CollectResult Bridge() => _bridgeQuery?.Invoke(account) ?? CollectStatusline(account);
+        if (_settings().ClaudeDirectQuery)
+        {
+            if (localOnly || RemoteRetryUtc > _now())
+                return Fallback(await Task.Run(Bridge, ct), account);
+            // 로그인 만료가 가까우면 Claude Code가 스스로 토큰을 연장하도록 숨김 세션을 백그라운드로 시작한다.
+            _keeper?.EnsureFreshInBackground();
+            int renewals;
+            var staleAuthFailure = false;
+            lock (_remoteLock) renewals = _authRenewals;
+            var login = _readLogin();
+            var direct = await (_directQuery?.Invoke(account, ct) ?? CollectDirectAsync(account, login, ct));
+            lock (_remoteLock)
+            {
+                // 조회 중에 연장이 끝났다면 이 인증 오류는 이전 토큰의 것일 수 있다: 백오프 없이 대기 중인 재확인에 맡긴다.
+                var renewedMeanwhile = _authRenewals != renewals;
+                UpdateAuthentication(direct, (_keeper?.IsRunning ?? false) || renewedMeanwhile);
+                if (direct.Success)
+                {
+                    _directFailures = 0;
+                    _nextDirectRetryUtc = null;
+                    _lastDirectFailure = null;
+                    _lastDirectSuccess = direct;
+                    return direct;
+                }
+                staleAuthFailure = renewedMeanwhile && direct.Error == CollectErrorKind.AuthRequired;
+                if (!staleAuthFailure) _nextDirectRetryUtc = _now() + Backoff.Next(++_directFailures, direct.RetryAfter);
+                _failedCredential = direct.Error == CollectErrorKind.AuthRequired ? CredentialKey(login) : null;
+                direct = direct with { NextRetryUtc = _nextDirectRetryUtc, RetryError = direct.Error };
+                _lastDirectFailure = direct;
+            }
+            // 진행 중인 이 요청이 끝난 뒤 새 토큰으로 한 번 더 확인한다(감시자가 진행 중 요청과 합친다).
+            if (staleAuthFailure) RemoteRecheckRequested?.Invoke(this, EventArgs.Empty);
+            // 직접 조회가 불가능한 환경이면 상태줄 기록으로 대체하되, 인증 오류는 그대로 알린다.
+            if (direct.Error is CollectErrorKind.RateLimited) return direct;
+            return Fallback(await Task.Run(Bridge, ct), account);
+        }
+        lock (_remoteLock)
+        {
+            _nextDirectRetryUtc = null;
+            _lastDirectFailure = null;
+            _lastDirectSuccess = null;
+            _directFailures = 0;
+        }
+        return await Task.Run(Bridge, ct);
+    }
+
+    /// <summary>
+    /// 직접 조회를 하지 않았거나 실패했을 때 보여 줄 결과. 같은 계정의 마지막 직접 조회와 상태줄 기록을
+    /// 구간별 관측 시각으로 비교해 더 새로운 값만 고른다(상태줄은 구간이 따로 갱신되므로 전체 시각으로 판단하지 않음).
+    /// 상태줄이 더 새로운 구간이 없으면 원격 실패를 그대로 돌려줘 화면이 "마지막 확인값"과 실패 사유를 함께 보이게 한다.
+    /// 원격 재시도 시각(<see cref="CollectResult.NextRetryUtc"/>)은 어느 경우에도 유지한다.
+    /// </summary>
+    CollectResult Fallback(CollectResult bridge, AccountInfo? account)
+    {
+        lock (_remoteLock) return FallbackLocked(bridge, account);
+    }
+
+    CollectResult FallbackLocked(CollectResult bridge, AccountInfo? account)
+    {
+        var key = account?.Key ?? (bridge.Success ? bridge.Account?.Key : null);
+        // 다른 계정의 직접 조회 값은 다시 쓰지 않는다.
+        if (key != null && _lastDirectSuccess?.Account?.Key is string lastKey && lastKey != key) _lastDirectSuccess = null;
+        var last = _lastDirectSuccess;
+        var failure = _lastDirectFailure is { } f ? f with { Account = f.Account ?? account, NextRetryUtc = _nextDirectRetryUtc } : null;
+        bridge = bridge with { NextRetryUtc = _nextDirectRetryUtc, RetryError = failure?.Error };
+        if (!bridge.Success) return failure ?? (last != null ? last with { NextRetryUtc = _nextDirectRetryUtc } : bridge);
+
+        var remoteNote = failure?.Message is string m ? $"계정 직접 조회 실패: {m} Claude Code 상태줄의 기록을 표시합니다." : null;
+        if (last == null) return bridge with { Message = remoteNote };
+
+        static DateTimeOffset At(UsageWindow w, CollectResult r) => w.ObservedAtUtc ?? r.ObservedAtUtc ?? DateTimeOffset.MinValue;
+        var newer = bridge.Windows.Where(b => last.Windows.FirstOrDefault(d => d.Id == b.Id) is not { } d || At(b, bridge) > At(d, last)).ToList();
+        if (newer.Count == 0) return failure ?? last with { NextRetryUtc = _nextDirectRetryUtc };
+        var windows = last.Windows
+            .Select(d => newer.FirstOrDefault(b => b.Id == d.Id) ?? d with { ObservedAtUtc = At(d, last) })
+            .Concat(newer.Where(b => last.Windows.All(d => d.Id != b.Id)))
+            .ToList();
+        return bridge with { Windows = windows, ObservedAtUtc = windows.Max(w => w.ObservedAtUtc), Message = remoteNote };
+    }
+
+    internal void UpdateAuthentication(CollectResult result, bool refreshing)
+    {
+        if (result.Success) { DirectAuthState = AuthState.Healthy; DirectQueryProblem = null; }
+        else if (result.Error == CollectErrorKind.AuthRequired)
+        {
+            DirectQueryProblem = result.Message;
+            DirectAuthState = refreshing ? AuthState.Refreshing : AuthState.Failed;
+        }
+    }
+
+    CollectResult CollectStatusline(AccountInfo? account)
+    {
+        ClaudeBridgeRecord? rec = null;
+        var bridgePath = AppPaths.ClaudeBridgeForRead;
+        if (bridgePath != null)
+        {
+            try { rec = JsonSerializer.Deserialize(File.ReadAllText(bridgePath), BridgeJsonContext.Default.ClaudeBridgeRecord); }
+            catch (Exception ex) when (ex is JsonException or IOException) { Log.Warn($"브리지 기록 읽기 실패: {ex.GetType().Name}"); }
+        }
+        var linked = IsStatuslineLinked();
+        if (rec == null)
+        {
+            return linked
+                ? CollectResult.Fail(CollectErrorKind.NotConfigured, "연동되었습니다. 터미널의 Claude Code에서 응답을 한 번 받으면 한도가 표시됩니다.", SourceKind.ClaudeStatusline)
+                : CollectResult.Fail(CollectErrorKind.NotConfigured, "Claude Code 상태줄 연동이 필요합니다.", SourceKind.ClaudeStatusline);
+        }
+        return ClaudeParsers.FromBridgeRecord(rec, account);
+    }
+
+    async Task<CollectResult> CollectDirectAsync(AccountInfo? account, ClaudeLogin login, CancellationToken ct)
+    {
+        if (!login.HasUsableAccess(_now()))
+            return CollectResult.Fail(CollectErrorKind.AuthRequired, ClaudeLogin.SignInMessage, SourceKind.ClaudeOAuthUsage);
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.anthropic.com/api/oauth/usage");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", login.AccessToken);
+            req.Headers.Add("anthropic-beta", "oauth-2025-04-20");
+            using var resp = await _http.SendAsync(req, ct);
+            if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                return CollectResult.Fail(CollectErrorKind.AuthRequired, "Claude 인증이 거부되었습니다. Claude Code에서 다시 로그인해 주세요.", SourceKind.ClaudeOAuthUsage);
+            if ((int)resp.StatusCode == 429)
+            {
+                TimeSpan? ra = resp.Headers.RetryAfter?.Delta ??
+                               (resp.Headers.RetryAfter?.Date is DateTimeOffset d ? d - DateTimeOffset.UtcNow : null);
+                return CollectResult.Fail(CollectErrorKind.RateLimited, "요청이 많아 잠시 후 다시 확인합니다.", SourceKind.ClaudeOAuthUsage, ra);
+            }
+            if (!resp.IsSuccessStatusCode)
+                return CollectResult.Fail(CollectErrorKind.Server, "Claude 서버에서 한도를 가져오지 못했습니다.", SourceKind.ClaudeOAuthUsage);
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            return ClaudeParsers.ParseOAuthUsage(body, account, DateTimeOffset.UtcNow);
+        }
+        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return CollectResult.Fail(CollectErrorKind.Timeout, "Claude 응답이 늦어 이번 확인을 건너뛰었습니다.", SourceKind.ClaudeOAuthUsage);
+        }
+        catch (HttpRequestException)
+        {
+            return CollectResult.Fail(CollectErrorKind.Network, "네트워크에 연결할 수 없습니다.", SourceKind.ClaudeOAuthUsage);
+        }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        _watcher?.Dispose();
+        _http.Dispose();
+        return ValueTask.CompletedTask;
+    }
+}

@@ -1,0 +1,18 @@
+# Local build and verification output
+[Bb]in/
+[Oo]bj/
+.vs/
+TestResults/
+/artifacts/
+/dist/
+/.codex-tmp/
+
+# Local settings, logs, and accounts used for verification
+*.user
+*.suo
+*.log
+.env
+.env.*
+!.env.example
+/docs/screenshots/real-*.png
+/docs/screenshots/claude-test-*.png

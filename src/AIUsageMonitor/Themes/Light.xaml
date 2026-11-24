@@ -1,0 +1,56 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <SolidColorBrush x:Key="WindowBg" Color="#FBFAF8" />
+  <SolidColorBrush x:Key="NavBg" Color="#F6F5F2" />
+  <SolidColorBrush x:Key="CardBg" Color="#FFFFFF" />
+  <SolidColorBrush x:Key="CardBorder" Color="#ECE8E2" />
+  <SolidColorBrush x:Key="Divider" Color="#EFEBE6" />
+  <SolidColorBrush x:Key="TextPrimary" Color="#15171A" />
+  <SolidColorBrush x:Key="TextSecondary" Color="#5B626C" />
+  <SolidColorBrush x:Key="TextTertiary" Color="#7D848E" />
+  <SolidColorBrush x:Key="Track" Color="#ECEDEF" />
+  <SolidColorBrush x:Key="CodexAccent" Color="#2FAE78" />
+  <SolidColorBrush x:Key="CodexStrong" Color="#13603F" />
+  <SolidColorBrush x:Key="CodexTint" Color="#F1F8F4" />
+  <SolidColorBrush x:Key="CodexBorder" Color="#D6EDE0" />
+  <SolidColorBrush x:Key="ClaudeAccent" Color="#E2702C" />
+  <SolidColorBrush x:Key="ClaudeStrong" Color="#B04B12" />
+  <SolidColorBrush x:Key="ClaudeTint" Color="#FDF3EC" />
+  <SolidColorBrush x:Key="ClaudeBorder" Color="#F6E0D1" />
+  <SolidColorBrush x:Key="AntigravityAccent" Color="#6E65D8" />
+  <SolidColorBrush x:Key="AntigravityStrong" Color="#4F46AC" />
+  <SolidColorBrush x:Key="AntigravityTint" Color="#F4F2FF" />
+  <SolidColorBrush x:Key="AntigravityBorder" Color="#E3DFFF" />
+  <SolidColorBrush x:Key="OkBg" Color="#E6F5EC" />
+  <SolidColorBrush x:Key="OkFg" Color="#17693F" />
+  <SolidColorBrush x:Key="InfoBg" Color="#E8F0FB" />
+  <SolidColorBrush x:Key="InfoFg" Color="#24548F" />
+  <SolidColorBrush x:Key="WarnBg" Color="#FFF3D1" />
+  <SolidColorBrush x:Key="WarnFg" Color="#7A4F00" />
+  <SolidColorBrush x:Key="CriticalBg" Color="#FDE7E7" />
+  <SolidColorBrush x:Key="CriticalFg" Color="#A3201A" />
+  <SolidColorBrush x:Key="NeutralBg" Color="#EFF0F2" />
+  <SolidColorBrush x:Key="NeutralFg" Color="#47505C" />
+  <SolidColorBrush x:Key="NavSelectedBg" Color="#E6F2EB" />
+  <SolidColorBrush x:Key="NavSelectedFg" Color="#13603F" />
+  <SolidColorBrush x:Key="NavHoverBg" Color="#EEEDE9" />
+  <SolidColorBrush x:Key="ButtonBg" Color="#FFFFFF" />
+  <SolidColorBrush x:Key="ButtonBorder" Color="#E2DED8" />
+  <SolidColorBrush x:Key="ButtonHoverBg" Color="#F4F2EE" />
+  <SolidColorBrush x:Key="ButtonPressedBg" Color="#EBE8E3" />
+  <SolidColorBrush x:Key="PrimaryBg" Color="#EAF5EF" />
+  <SolidColorBrush x:Key="PrimaryBorder" Color="#CFE8DA" />
+  <SolidColorBrush x:Key="PrimaryFg" Color="#13603F" />
+  <SolidColorBrush x:Key="PrimaryHoverBg" Color="#DDF0E5" />
+  <SolidColorBrush x:Key="CaptionHoverBg" Color="#EDEBE7" />
+  <SolidColorBrush x:Key="CloseHoverBg" Color="#C42B1C" />
+  <SolidColorBrush x:Key="Focus" Color="#1F6FD1" />
+  <SolidColorBrush x:Key="PopupBg" Color="#FFFFFF" />
+  <SolidColorBrush x:Key="PopupBorder" Color="#E3E0DA" />
+  <SolidColorBrush x:Key="DevBg" Color="#FFF0C2" />
+  <SolidColorBrush x:Key="DevFg" Color="#6B4A00" />
+  <Color x:Key="ShadowColor">#33000000</Color>
+  <SolidColorBrush x:Key="ToggleOff" Color="#C9CDD3" />
+  <SolidColorBrush x:Key="ToggleOn" Color="#2FAE78" />
+  <SolidColorBrush x:Key="Thumb" Color="#FFFFFF" />
+</ResourceDictionary>
