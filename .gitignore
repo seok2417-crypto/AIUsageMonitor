@@ -16,3 +16,4 @@ TestResults/
 !.env.example
 /docs/screenshots/real-*.png
 /docs/screenshots/claude-test-*.png
+/.tmp/

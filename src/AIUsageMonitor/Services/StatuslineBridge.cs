@@ -36,6 +36,7 @@ public static class StatuslineBridge
         string output;
         try { output = RunOriginal(input) ?? DefaultLine(input); }
         catch { output = DefaultLine(input); }
+        output = AppendContext(output, input);
 
         try
         {
@@ -159,6 +160,37 @@ public static class StatuslineBridge
             catch { }
         }
         return null;
+    }
+
+    /// <summary>
+    /// 출력의 첫 줄 끝에 " | ctx N%"를 붙인다. 값은 stdin의 <c>context_window.used_percentage</c>(반올림 정수)이며,
+    /// null이거나 없으면 "ctx --". 여러 줄 출력이면 첫 줄에만 붙이고 나머지 줄과 줄바꿈은 그대로 둔다.
+    /// </summary>
+    internal static string AppendContext(string? output, string input)
+    {
+        var ctx = ContextText(input);
+        output ??= "";
+        var nl = output.IndexOf('\n');
+        var first = nl < 0 ? output : output[..nl];
+        var rest = nl < 0 ? "" : output[nl..];
+        var cr = first.EndsWith('\r') ? "\r" : "";
+        if (cr.Length > 0) first = first[..^1];
+        var line = first.Length == 0 ? ctx : first + " | " + ctx;
+        return line + cr + rest;
+    }
+
+    internal static string ContextText(string input)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(input);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("context_window", out var cw) && cw.ValueKind == JsonValueKind.Object
+                && cw.TryGetProperty("used_percentage", out var u) && u.ValueKind == JsonValueKind.Number)
+                return $"ctx {Math.Round(u.GetDouble(), MidpointRounding.AwayFromZero).ToString("0", System.Globalization.CultureInfo.InvariantCulture)}%";
+        }
+        catch { }
+        return "ctx --";
     }
 
     /// <summary>기존 상태줄이 없을 때의 짧은 기본 표시.</summary>
