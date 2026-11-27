@@ -43,6 +43,8 @@ public sealed record UsageWindow
     public DateTimeOffset? ResetsAtUtc { get; init; }
     /// <summary>When this specific window was last observed (sources may update windows independently).</summary>
     public DateTimeOffset? ObservedAtUtc { get; init; }
+    /// <summary>Overrides the snapshot source for a window carried over from another source.</summary>
+    public SourceKind? ObservationSource { get; init; }
     /// <summary>Optional group label when a provider has more than one metered bucket.</summary>
     public string? Group { get; init; }
 

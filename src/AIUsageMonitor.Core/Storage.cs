@@ -33,6 +33,7 @@ public sealed class AppSettings
 public sealed class SnapshotCache
 {
     public List<ProviderSnapshot> Snapshots { get; set; } = new();
+    public List<QuotaSeries> QuotaObservations { get; set; } = new();
 }
 
 public sealed class AlertHistoryItem

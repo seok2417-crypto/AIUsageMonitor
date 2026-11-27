@@ -189,11 +189,11 @@ public partial class App : Application
         var snaps = new List<ProviderSnapshot>();
         foreach (var card in Cards)
         {
-            var snap = Monitor.Get(card.Provider);
+            var (snap, rateLimitRetry, forecasts) = Monitor.GetDisplayState(card.Provider, now, _main?.IsVisible == true);
             snaps.Add(snap);
             var loginNeeded = card.Provider == ProviderId.Claude && Settings.ClaudeDirectQuery &&
                 _claudeCollector?.DirectAuthState == ClaudeCollector.AuthState.Failed;
-            card.Update(snap, now, tz, linked, current, loginNeeded);
+            card.Update(snap, now, tz, linked, current, loginNeeded, rateLimitRetry, forecasts);
         }
         var resets = ResetItemViewModel.Build(snaps, now, tz, 4);
         Resets.Clear();
@@ -235,6 +235,7 @@ public partial class App : Application
         NativeUi.SetForegroundWindow(new WindowInteropHelper(_main).Handle);
         if (page != null) _main.ShowPage(page);
         OnDashboardVisibilityChanged();
+        RenderAll();
     }
 
     public void OpenHelp(ProviderId p) => ShowDashboard("settings");

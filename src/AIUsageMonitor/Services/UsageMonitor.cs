@@ -31,6 +31,7 @@ public sealed class UsageMonitor : IAsyncDisposable
     public static readonly TimeSpan ForegroundInterval = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan BackgroundInterval = TimeSpan.FromSeconds(180);
     public static readonly TimeSpan ManualMinGap = TimeSpan.FromSeconds(10);
+    internal static readonly TimeSpan ClaudeDirectMinGap = TimeSpan.FromMinutes(2);
     static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(45);
 
     readonly Dictionary<ProviderId, Runtime> _rt = new();
@@ -39,6 +40,7 @@ public sealed class UsageMonitor : IAsyncDisposable
     readonly CancellationTokenSource _cts = new();
     readonly Func<AppSettings> _settings;
     readonly NotificationState _notifyState;
+    readonly QuotaForecast _quotaForecast;
     readonly bool _persist;
     Timer? _timer;
 
@@ -75,12 +77,18 @@ public sealed class UsageMonitor : IAsyncDisposable
         _persist = persist;
         _notifyState = persist ? JsonStore.Load(AppPaths.NotificationState, () => new NotificationState(), Log.Warn) : new NotificationState();
         var cache = persist ? JsonStore.Load(AppPaths.Cache, () => new SnapshotCache(), Log.Warn) : new SnapshotCache();
+        _quotaForecast = new QuotaForecast(cache.QuotaObservations);
         foreach (var c in collectors)
         {
             var sm = new ProviderStateMachine(ProviderSnapshot.Empty(c.Provider, SourceStatus.Loading));
             var cached = cache.Snapshots.FirstOrDefault(s => s.Provider == c.Provider);
             if (cached != null) sm.Restore(cached);
             var rt = new Runtime { Collector = c, State = sm };
+            if (c.Provider == ProviderId.Claude && sm.Current.RetryError == CollectErrorKind.RateLimited)
+            {
+                rt.LastStartUtc = sm.Current.LastAttemptUtc ?? DateTimeOffset.MinValue;
+                rt.NextDueUtc = Max(sm.Current.NextRetryUtc ?? DateTimeOffset.MinValue, ClaudeDirectAllowedAt(rt));
+            }
             _rt[c.Provider] = rt;
             c.DataMayHaveChanged += (_, _) => OnSourceSignal(rt);
             if (c is ClaudeCollector claude) claude.RemoteRecheckRequested += (_, _) => OnRemoteRecheck(rt);
@@ -101,6 +109,20 @@ public sealed class UsageMonitor : IAsyncDisposable
 
     public bool Has(ProviderId p) => _rt.ContainsKey(p);
 
+    internal (ProviderSnapshot Snapshot, DateTimeOffset? RateLimitRetry, Dictionary<string, QuotaOutlook>? Forecasts)
+        GetDisplayState(ProviderId provider, DateTimeOffset now, bool includeForecasts)
+    {
+        lock (_lock)
+        {
+            var rt = _rt[provider];
+            var snapshot = rt.State.Current;
+            DateTimeOffset? retry = null;
+            if (snapshot.RetryError == CollectErrorKind.RateLimited && snapshot.NextRetryUtc is DateTimeOffset requested)
+                retry = snapshot.IsRefreshing && rt.LastStartUtc >= requested ? requested : Max(requested, rt.NextDueUtc);
+            return (snapshot, retry, includeForecasts ? _quotaForecast.Estimate(snapshot, now) : null);
+        }
+    }
+
     public int? CodexHelperPid => _rt.TryGetValue(ProviderId.Codex, out var r) && r.Collector is CodexCollector cc ? cc.HelperProcessId : null;
 
     TimeSpan IntervalFor(Runtime rt) => IntervalForUnlocked(rt, Foreground);
@@ -108,12 +130,17 @@ public sealed class UsageMonitor : IAsyncDisposable
     TimeSpan IntervalForUnlocked(Runtime rt, bool fg)
     {
         if (rt.Collector.Provider == ProviderId.Claude && _settings().ClaudeDirectQuery)
-            return fg ? TimeSpan.FromSeconds(120) : TimeSpan.FromSeconds(300);
+            return fg ? ClaudeDirectMinGap : TimeSpan.FromMinutes(5);
         if (rt.Collector.Provider == ProviderId.Antigravity) return TimeSpan.FromMinutes(5);
         return fg ? ForegroundInterval : BackgroundInterval;
     }
 
     bool Enabled(ProviderId p) => _settings().IsProviderShown(p);
+
+    DateTimeOffset ClaudeDirectAllowedAt(Runtime rt) => rt.Collector.Provider == ProviderId.Claude && _settings().ClaudeDirectQuery
+        ? rt.LastStartUtc + ClaudeDirectMinGap : DateTimeOffset.MinValue;
+
+    static DateTimeOffset Max(DateTimeOffset a, DateTimeOffset b) => a > b ? a : b;
 
     void Tick()
     {
@@ -164,7 +191,7 @@ public sealed class UsageMonitor : IAsyncDisposable
             foreach (var rt in _rt.Values)
             {
                 var due = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(3);
-                rt.NextDueUtc = rt.State.Current.NextRetryUtc is DateTimeOffset retry && retry > due ? retry : due;
+                rt.NextDueUtc = Max(Max(due, rt.State.Current.NextRetryUtc ?? due), ClaudeDirectAllowedAt(rt));
             }
     }
 
@@ -215,7 +242,11 @@ public sealed class UsageMonitor : IAsyncDisposable
             {
                 // 연장 완료 재확인은 인증 오류 백오프가 풀린 수집기 기준 시각을 쓴다(화면 상태의 시각은 이전 백오프일 수 있음).
                 var retryAt = remoteRecheck && rt.Collector is ClaudeCollector claude ? claude.RemoteRetryUtc : rt.State.Current.NextRetryUtc;
+                // A local statusline event can update the display during a cooldown without allowing another remote request.
+                if (rt.State.Current.RetryError == CollectErrorKind.RateLimited && rt.State.Current.NextRetryUtc is DateTimeOffset limit)
+                    retryAt = Max(retryAt ?? limit, limit);
                 if (retryAt is DateTimeOffset retry && now < retry) return false;
+                if (!remoteRecheck && now < ClaudeDirectAllowedAt(rt)) return false;
                 rt.LastStartUtc = now;
                 rt.NextDueUtc = now + IntervalFor(rt); // 실패 시 아래에서 백오프로 덮어쓴다.
             }
@@ -258,16 +289,18 @@ public sealed class UsageMonitor : IAsyncDisposable
             pendingRemote = rt.PendingRemoteRecheck;
             rt.PendingRemoteRecheck = false;
             var previous = rt.State.Current;
-            if (localOnly && previous.RetryError == CollectErrorKind.RateLimited && previous.NextRetryUtc > DateTimeOffset.UtcNow)
+            var now = DateTimeOffset.UtcNow;
+            if (localOnly && previous.RetryError == CollectErrorKind.RateLimited && previous.NextRetryUtc > now)
                 result = result with { NextRetryUtc = previous.NextRetryUtc, RetryError = CollectErrorKind.RateLimited };
-            var applied = rt.State.Apply(seq, result, DateTimeOffset.UtcNow);
+            var applied = rt.State.Apply(seq, result, now);
             snap = rt.State.Current;
             if (snap.NextRetryUtc is DateTimeOffset retry && retry > rt.NextDueUtc)
                 rt.NextDueUtc = retry;
             if (applied && result.Success)
             {
                 var s = _settings();
-                alerts = NotificationPolicy.Evaluate(_notifyState, snap, new AlertSettings(s.UsageAlerts, s.ResetAlerts, new[] { 80, 95 }), DateTimeOffset.UtcNow);
+                _quotaForecast.Observe(snap, now);
+                alerts = NotificationPolicy.Evaluate(_notifyState, snap, new AlertSettings(s.UsageAlerts, s.ResetAlerts, new[] { 80, 95 }), now);
             }
         }
         if (!result.Success) Log.Info($"{rt.Collector.Provider}: {result.Error}");
@@ -295,7 +328,13 @@ public sealed class UsageMonitor : IAsyncDisposable
                 NotificationState ns;
                 lock (_lock)
                 {
-                    cache = new SnapshotCache { Snapshots = _rt.Values.Select(r => r.State.Current).Where(s => s.HasData).Select(s => s with { IsRefreshing = false }).ToList() };
+                    cache = new SnapshotCache
+                    {
+                        Snapshots = _rt.Values.Select(r => r.State.Current)
+                            .Where(s => s.HasData || s.Provider == ProviderId.Claude && s.RetryError == CollectErrorKind.RateLimited)
+                            .Select(s => s with { IsRefreshing = false }).ToList(),
+                        QuotaObservations = _quotaForecast.Copy(),
+                    };
                     ns = new NotificationState { Windows = new(_notifyState.Windows.ToDictionary(k => k.Key, v => new WindowAlertState { LastUsed = v.Value.LastUsed, LastResetsAt = v.Value.LastResetsAt, LastObservedAtUtc = v.Value.LastObservedAtUtc, HighestFired = v.Value.HighestFired, UpdatedAtUtc = v.Value.UpdatedAtUtc })) };
                 }
                 save(cache, ns);

@@ -32,9 +32,8 @@ public static class NativeUi
         var mon = MonitorFromPoint(new POINT { X = cursorX, Y = cursorY }, 2 /* NEAREST */);
         var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
         if (!GetMonitorInfo(mon, ref mi)) return;
-        uint dpiX = 96;
-        try { GetDpiForMonitor(mon, 0, out dpiX, out _); } catch { }
-        var scale = dpiX / 96.0;
+        var scale = 1.0;
+        try { if (GetDpiForMonitor(mon, 0, out var dpiX, out _) == 0 && dpiX > 0) scale = dpiX / 96.0; } catch { }
 
         var autoHideGap = mi.rcWork.Left == mi.rcMonitor.Left && mi.rcWork.Top == mi.rcMonitor.Top
             && mi.rcWork.Right == mi.rcMonitor.Right && mi.rcWork.Bottom == mi.rcMonitor.Bottom ? 56 : 0;
@@ -45,12 +44,23 @@ public static class NativeUi
         var dipH = Math.Min(popup.DesiredSize.Height, popup.MaxHeight);
         var w = (int)Math.Ceiling(dipW * scale);
         var h = (int)Math.Ceiling(dipH * scale);
-        // 팝업 바깥 그림자 여백(12 DIP)은 화면 가장자리에 붙어도 되므로 여백을 줄인다.
-        var margin = (int)Math.Round(0 * scale);
+        const uint noSize = 0x0001, noActivate = 0x0010, noZOrder = 0x0004;
+        var flags = noActivate | noZOrder;
+        if (popup.IsVisible)
+        {
+            // WPF sizes the visible window after content/DPI changes. Anchor its measured HWND without resizing it again.
+            popup.UpdateLayout();
+            if (GetWindowRect(hwnd, out var actual))
+            {
+                w = actual.Right - actual.Left;
+                h = actual.Bottom - actual.Top;
+                flags |= noSize;
+            }
+        }
         var (x, y) = ComputePopupPosition(cursorX, cursorY,
             new PixelRect(mi.rcMonitor.Left, mi.rcMonitor.Top, mi.rcMonitor.Right, mi.rcMonitor.Bottom),
-            new PixelRect(mi.rcWork.Left, mi.rcWork.Top, mi.rcWork.Right, mi.rcWork.Bottom), w, h, margin);
-        SetWindowPos(hwnd, IntPtr.Zero, x, y, w, h, 0x0010 /* NOACTIVATE */ | 0x0004 /* NOZORDER */);
+            new PixelRect(mi.rcWork.Left, mi.rcWork.Top, mi.rcWork.Right, mi.rcWork.Bottom), w, h, margin: 0);
+        SetWindowPos(hwnd, IntPtr.Zero, x, y, w, h, flags);
     }
 
     public static (int x, int y) CursorPosition()
@@ -76,6 +86,7 @@ public static class NativeUi
     [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
     [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);

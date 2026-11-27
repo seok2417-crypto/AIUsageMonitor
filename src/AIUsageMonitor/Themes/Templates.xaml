@@ -44,6 +44,7 @@
         <RowDefinition Height="Auto" />
         <RowDefinition Height="Auto" />
         <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
       </Grid.RowDefinitions>
       <Grid.ColumnDefinitions>
         <ColumnDefinition Width="*" />
@@ -85,6 +86,10 @@
                    Typography.NumeralAlignment="Tabular" />
       </Grid>
       <TextBlock Grid.Row="3" Grid.ColumnSpan="2" Text="{Binding ObservedNote}" Style="{StaticResource Tertiary}" Margin="0,4,0,0" TextWrapping="Wrap" />
+      <Border Grid.Row="4" Grid.ColumnSpan="2" Style="{StaticResource TonePill}" Tag="Warning" CornerRadius="8"
+              Margin="0,8,0,0" Padding="10,6" Visibility="{Binding ForecastText, Converter={StaticResource StrToVis}}">
+        <TextBlock Text="{Binding ForecastText}" FontFamily="{StaticResource UiFont}" FontSize="12.5" TextWrapping="Wrap" />
+      </Border>
     </Grid>
     <DataTemplate.Triggers>
       <DataTrigger Binding="{Binding IsPrimary}" Value="False">

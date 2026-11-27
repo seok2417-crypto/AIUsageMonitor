@@ -49,6 +49,37 @@ public static class TimeText
         return $"초기화 {ClockLabel(r, nowUtc, tz)} · {Countdown(r, nowUtc)}";
     }
 
+    /// <summary>
+    /// "이 속도라면 월요일 초기화 전에 일요일 오후에 사용량이 모두 소진됩니다." or
+    /// "이 속도라면 월요일 초기화까지 사용량이 충분합니다."
+    /// </summary>
+    public static string QuotaOutlookLine(QuotaOutlook outlook, DateTimeOffset nowUtc, TimeZoneInfo tz)
+    {
+        var resetDay = DayWord(outlook.ResetsAtUtc, nowUtc, tz);
+        if (outlook.ExhaustsAtUtc is not DateTimeOffset exhausts)
+            return $"이 속도라면 {resetDay} 초기화까지 사용량이 충분합니다.";
+        var exhaustDay = DayWord(exhausts, nowUtc, tz);
+        var period = DayPeriod(exhausts, tz);
+        return exhaustDay == resetDay
+            ? $"이 속도라면 {resetDay} 초기화 전인 {period}에 사용량이 모두 소진됩니다."
+            : $"이 속도라면 {resetDay} 초기화 전에 {exhaustDay} {period}에 사용량이 모두 소진됩니다.";
+    }
+
+    /// <summary>"오늘", "내일", "일요일", or "다음 주 금요일" when it is a week or more away.</summary>
+    static string DayWord(DateTimeOffset whenUtc, DateTimeOffset nowUtc, TimeZoneInfo tz)
+    {
+        var w = ToLocal(whenUtc, tz);
+        var days = (w.Date - ToLocal(nowUtc, tz).Date).Days;
+        var weekday = w.ToString("dddd", Ko);
+        return days switch { 0 => "오늘", 1 => "내일", >= 7 => $"다음 주 {weekday}", _ => weekday };
+    }
+
+    /// <summary>새벽(0–6시), 오전(6–12시), 오후(12–18시), 저녁(18–24시).</summary>
+    static string DayPeriod(DateTimeOffset whenUtc, TimeZoneInfo tz) => ToLocal(whenUtc, tz).Hour switch
+    {
+        < 6 => "새벽", < 12 => "오전", < 18 => "오후", _ => "저녁",
+    };
+
     /// <summary>"방금 확인", "3분 전 확인", "오늘 14:02 확인".</summary>
     public static string Checked(DateTimeOffset? observedUtc, DateTimeOffset nowUtc, TimeZoneInfo tz)
     {

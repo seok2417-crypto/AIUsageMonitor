@@ -27,6 +27,7 @@ public sealed class WindowViewModel : Observable
 {
     string _name = "", _percent = "—", _remaining = "", _resetClock = "", _resetCountdown = "", _resetLine = "", _warning = "", _warningGlyph = "", _observedNote = "";
     double _fraction;
+    string _forecastText = "";
     bool _isPrimary, _hasWarning, _hasPercent, _resetPassed, _isStale;
     Tone _warningTone;
 
@@ -46,9 +47,11 @@ public sealed class WindowViewModel : Observable
     public string WarningGlyph { get => _warningGlyph; set => Set(ref _warningGlyph, value); }
     public Tone WarningTone { get => _warningTone; set => Set(ref _warningTone, value); }
     public string ObservedNote { get => _observedNote; set => Set(ref _observedNote, value); }
+    public string ForecastText { get => _forecastText; private set => Set(ref _forecastText, value); }
     public bool IsStale { get => _isStale; set => Set(ref _isStale, value); }
 
-    public void Update(UsageWindow w, bool primary, DateTimeOffset now, TimeZoneInfo tz, DateTimeOffset? snapshotObserved, SourceKind source = SourceKind.None)
+    public void Update(UsageWindow w, bool primary, DateTimeOffset now, TimeZoneInfo tz, DateTimeOffset? snapshotObserved,
+        SourceKind source = SourceKind.None, QuotaOutlook? forecast = null)
     {
         Id = w.Id;
         Name = w.Group != null ? $"{w.Group} · {w.DisplayName}" : w.DisplayName;
@@ -70,6 +73,7 @@ public sealed class WindowViewModel : Observable
             ResetCountdown = "";
         }
         ResetLine = TimeText.ResetLine(w.ResetsAtUtc, now, tz);
+        ForecastText = forecast != null ? TimeText.QuotaOutlookLine(forecast, now, tz) : "";
 
         var used = w.UsedPercent ?? 0;
         if (w.UsedPercent is null) { HasWarning = false; WarningText = ""; }
@@ -79,7 +83,7 @@ public sealed class WindowViewModel : Observable
         else { HasWarning = false; WarningText = ""; }
 
         var observed = w.ObservedAtUtc ?? snapshotObserved;
-        IsStale = observed is DateTimeOffset o && now - o > Freshness.For(source);
+        IsStale = observed is DateTimeOffset o && now - o > Freshness.For(w.ObservationSource ?? source);
         ObservedNote = observed.HasValue ? (IsStale ? "오래된 정보 · " : "") + TimeText.Checked(observed, now, tz) : "관측 시각 없음";
     }
 }
@@ -118,10 +122,16 @@ public sealed class ProviderCardViewModel : Observable
 
     public ProviderSnapshot? Snapshot { get; private set; }
 
-    public void Update(ProviderSnapshot s, DateTimeOffset now, TimeZoneInfo tz, bool claudeLinked, bool claudeLinkCurrent, bool claudeLoginNeeded = false)
+    public void Update(ProviderSnapshot s, DateTimeOffset now, TimeZoneInfo tz, bool claudeLinked, bool claudeLinkCurrent,
+        bool claudeLoginNeeded = false, DateTimeOffset? rateLimitRetry = null, IReadOnlyDictionary<string, QuotaOutlook>? forecasts = null)
     {
         Snapshot = s;
         var status = ProviderStateMachine.EffectiveStatus(s, now);
+        var retryAt = rateLimitRetry ?? (s.RetryError == CollectErrorKind.RateLimited ? s.NextRetryUtc : null);
+        var rateLimited = status == SourceStatus.RateLimited || retryAt > now;
+        var retryNote = retryAt is DateTimeOffset retry && retry > now
+            ? $"사용량 조회 제한 · {TimeText.ClockLabel(retry, now, tz)} 자동 확인 예정"
+            : s.IsRefreshing ? "사용량을 다시 확인하고 있습니다." : "사용량 조회 제한 · 잠시 후 다시 확인합니다.";
         IsRefreshing = s.IsRefreshing;
         HasData = s.HasData;
         IsLastKnown = s.IsLastKnown || status != SourceStatus.Ok;
@@ -136,7 +146,7 @@ public sealed class ProviderCardViewModel : Observable
             _ => s.HasData && !IsAntigravity ? "계정 정보 확인 불가" : "",
         };
 
-        (StatusText, StatusGlyph, StatusTone) = status switch
+        (StatusText, StatusGlyph, StatusTone) = (rateLimited ? SourceStatus.RateLimited : status) switch
         {
             SourceStatus.Ok when s.IsLastKnown => ("마지막 확인값", "", Tone.Info),
             SourceStatus.Ok => ("정상", "", Tone.Ok),
@@ -168,13 +178,14 @@ public sealed class ProviderCardViewModel : Observable
             SourceStatus.RateLimited => "잠시 후 다시 확인합니다",
             _ => "한도를 확인하지 못했습니다",
         };
-        EmptyMessage = s.Message ?? (status == SourceStatus.Loading ? "처음 연결은 몇 초 걸릴 수 있습니다." : "");
+        EmptyMessage = rateLimited ? retryNote : s.Message ?? (status == SourceStatus.Loading ? "처음 연결은 몇 초 걸릴 수 있습니다." : "");
 
         (ActionId, ActionText) = (Provider, status) switch
         {
             (ProviderId.Claude, _) when claudeLoginNeeded => ("login-claude", "Claude 다시 로그인"),
             (ProviderId.Claude, SourceStatus.NotConfigured) when !claudeLinked => ("link-claude", "Claude 연동하기"),
             (ProviderId.Claude, _) when s.Source == SourceKind.ClaudeStatusline && claudeLinked && !claudeLinkCurrent => ("link-claude", "다시 연동하기"),
+            (_, _) when rateLimited && retryAt > now => ("", ""),
             (_, SourceStatus.Failed or SourceStatus.RateLimited) => ("retry", "다시 시도"),
             (_, SourceStatus.AuthRequired or SourceStatus.NotInstalled) => ("help", "연결 방법 보기"),
             _ => ("", ""),
@@ -185,6 +196,11 @@ public sealed class ProviderCardViewModel : Observable
         if (s.HasData && claudeLoginNeeded)
         {
             BannerText = "계정 직접 조회를 다시 시작하려면 Claude Code에 로그인해 주세요.";
+            HasBanner = true;
+        }
+        else if (s.HasData && rateLimited)
+        {
+            BannerText = retryNote;
             HasBanner = true;
         }
         else if (s.HasData && status is not (SourceStatus.Ok or SourceStatus.Loading))
@@ -229,7 +245,9 @@ public sealed class ProviderCardViewModel : Observable
         for (int i = 0; i < windows.Count; i++)
         {
             if (i >= Windows.Count) Windows.Add(new WindowViewModel());
-            Windows[i].Update(windows[i], i == 0, now, tz, s.ObservedAtUtc, s.Source);
+            var w = windows[i];
+            var forecast = forecasts != null && forecasts.TryGetValue(w.Id, out var outlook) ? outlook : null;
+            Windows[i].Update(w, i == 0, now, tz, s.ObservedAtUtc, s.Source, forecast);
         }
     }
 }

@@ -233,7 +233,7 @@ public sealed class ClaudeCollector : IUsageCollector
             }
             // 진행 중인 이 요청이 끝난 뒤 새 토큰으로 한 번 더 확인한다(감시자가 진행 중 요청과 합친다).
             if (staleAuthFailure) RemoteRecheckRequested?.Invoke(this, EventArgs.Empty);
-            // 직접 조회가 불가능한 환경이면 상태줄 기록으로 대체하되, 인증 오류는 그대로 알린다.
+            // 상태줄 변경은 별도 로컬 경로로 반영한다. 429 직후에는 마지막 확인값을 유지한다.
             if (direct.Error is CollectErrorKind.RateLimited) return direct;
             return Fallback(await Task.Run(Bridge, ct), account);
         }
@@ -275,7 +275,7 @@ public sealed class ClaudeCollector : IUsageCollector
         var newer = bridge.Windows.Where(b => last.Windows.FirstOrDefault(d => d.Id == b.Id) is not { } d || At(b, bridge) > At(d, last)).ToList();
         if (newer.Count == 0) return failure ?? last with { NextRetryUtc = _nextDirectRetryUtc };
         var windows = last.Windows
-            .Select(d => newer.FirstOrDefault(b => b.Id == d.Id) ?? d with { ObservedAtUtc = At(d, last) })
+            .Select(d => newer.FirstOrDefault(b => b.Id == d.Id) ?? d with { ObservedAtUtc = At(d, last), ObservationSource = last.Source })
             .Concat(newer.Where(b => last.Windows.All(d => d.Id != b.Id)))
             .ToList();
         return bridge with { Windows = windows, ObservedAtUtc = windows.Max(w => w.ObservedAtUtc), Message = remoteNote };

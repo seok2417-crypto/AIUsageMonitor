@@ -122,7 +122,7 @@ public sealed class ProviderStateMachine
     /// <summary>Restores a cached snapshot at startup; always marked as last known until refreshed.</summary>
     public void Restore(ProviderSnapshot cached)
     {
-        if (!cached.HasData) return;
+        if (!cached.HasData && cached.Status != SourceStatus.RateLimited && cached.RetryError != CollectErrorKind.RateLimited) return;
         // Recheck the credentials at startup. For older snapshots the fallback stored only the error text.
         var retryWasClaudeAuth = cached.Provider == ProviderId.Claude && (cached.RetryError == CollectErrorKind.AuthRequired ||
             (cached.RetryError is null && (cached.Status == SourceStatus.AuthRequired ||
@@ -130,7 +130,8 @@ public sealed class ProviderStateMachine
                 cached.Message?.StartsWith("계정 직접 조회 실패: Claude Code CLI 로그인이 없습니다", StringComparison.Ordinal) == true ||
                 cached.Message?.StartsWith("계정 직접 조회 실패: Claude 인증이 거부", StringComparison.Ordinal) == true)));
         var retryError = cached.RetryError ?? (cached.Status == SourceStatus.RateLimited ? CollectErrorKind.RateLimited : (CollectErrorKind?)null);
-        Current = cached with { IsLastKnown = true, IsRefreshing = false, Status = SourceStatus.Ok, Message = null,
+        Current = cached with { IsLastKnown = cached.HasData, IsRefreshing = false,
+            Status = cached.HasData ? SourceStatus.Ok : SourceStatus.RateLimited, Message = cached.HasData ? null : cached.Message,
             NextRetryUtc = retryWasClaudeAuth ? null : cached.NextRetryUtc, RetryError = retryWasClaudeAuth ? null : retryError };
     }
 
