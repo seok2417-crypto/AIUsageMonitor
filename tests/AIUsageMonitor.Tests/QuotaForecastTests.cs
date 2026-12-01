@@ -238,6 +238,104 @@ public class QuotaForecastTests
                 yield return value;
     }
 
+    [Fact]
+    public void Antigravity_tracks_weekly_windows_independently_without_account_and_survives_reload()
+    {
+        var now = Start;
+        var geminiReset = now.AddDays(3); // 4 days elapsed
+        var thirdPartyReset = now.AddDays(3);
+        var snap = AntigravitySnapshot(now, geminiReset, 70, thirdPartyReset, 30);
+
+        var history = new QuotaForecast();
+        history.Observe(snap, now);
+
+        var saved = history.Copy();
+        Assert.Equal(2, saved.Count);
+        Assert.Equal(new[] { "gemini-weekly", "3p-weekly" }, saved.Select(s => s.WindowId));
+
+        var outlooks = history.Estimate(snap, now)!;
+        Assert.Equal(2, outlooks.Count);
+        Assert.False(outlooks.ContainsKey("gemini-5h"));
+        Assert.False(outlooks.ContainsKey("3p-5h"));
+        // gemini-weekly: 70% in 4 days -> exhausts before reset
+        var expectedGemini = now.AddMinutes(30 * TimeSpan.FromDays(4).TotalMinutes / 70);
+        Assert.Equal(expectedGemini, outlooks["gemini-weekly"].ExhaustsAtUtc!.Value, TimeSpan.FromSeconds(1));
+        // 3p-weekly: 30% in 4 days -> lasts until reset
+        Assert.Null(outlooks["3p-weekly"].ExhaustsAtUtc);
+
+        var json = JsonSerializer.Serialize(new SnapshotCache { QuotaObservations = saved }, JsonStore.Options);
+        var reloaded = new QuotaForecast(JsonSerializer.Deserialize<SnapshotCache>(json, JsonStore.Options)!.QuotaObservations);
+        Assert.Null(reloaded.Estimate(snap with { IsLastKnown = true }, now));
+        var afterReload = reloaded.Estimate(snap, now.AddMinutes(1))!;
+        Assert.Equal(expectedGemini, afterReload["gemini-weekly"].ExhaustsAtUtc!.Value, TimeSpan.FromSeconds(1));
+        Assert.Null(afterReload["3p-weekly"].ExhaustsAtUtc);
+    }
+
+    [Fact]
+    public void Antigravity_detects_recent_burst_independently_per_weekly_window()
+    {
+        var history = new QuotaForecast();
+        var reset = Start.AddDays(1); // 6 days elapsed
+        // Gemini stays flat at 20% (plenty); Claude·GPT bursts 10 -> 30% over 1 hour (exhausts in 3.5h).
+        history.Observe(AntigravitySnapshot(Start, reset, 20, reset, 10), Start);
+        history.Observe(AntigravitySnapshot(Start.AddMinutes(30), reset, 20, reset, 20), Start.AddMinutes(30));
+        var now = Start.AddMinutes(60);
+        var current = AntigravitySnapshot(now, reset, 20, reset, 30);
+        history.Observe(current, now);
+
+        var outlooks = history.Estimate(current, now)!;
+        Assert.Null(outlooks["gemini-weekly"].ExhaustsAtUtc);
+        Assert.Equal(now.AddMinutes(210), outlooks["3p-weekly"].ExhaustsAtUtc!.Value, TimeSpan.FromSeconds(1));
+    }
+
+    [Fact]
+    public void Antigravity_card_orders_windows_by_model_and_groups_into_two_columns_when_wide()
+    {
+        var now = Start;
+        var reset = now.AddDays(3);
+        var snap = AntigravitySnapshot(now, reset, 70, reset, 30);
+        var forecast = new QuotaForecast();
+        forecast.Observe(snap, now);
+        var outlooks = forecast.Estimate(snap, now);
+
+        var card = new ProviderCardViewModel(ProviderId.Antigravity);
+        card.Update(snap, now, TimeZoneInfo.Utc, false, false, forecasts: outlooks);
+
+        Assert.Equal(new[] { "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly" }, card.Windows.Select(w => w.Id));
+        Assert.True(card.Windows[0].IsPrimary);
+        Assert.False(card.Windows[1].IsPrimary);
+        Assert.True(card.Windows[2].IsPrimary);
+        Assert.False(card.Windows[3].IsPrimary);
+        Assert.Contains("소진됩니다", card.Windows[1].ForecastText);
+        Assert.Contains("충분합니다", card.Windows[3].ForecastText);
+        Assert.Equal("", card.Windows[0].ForecastText);
+        Assert.Equal("", card.Windows[2].ForecastText);
+
+        Assert.Equal(2, card.WindowGroups.Count);
+        Assert.Equal(new[] { "gemini-5h", "gemini-weekly" }, card.WindowGroups[0].Windows.Select(w => w.Id));
+        Assert.Equal(new[] { "3p-5h", "3p-weekly" }, card.WindowGroups[1].Windows.Select(w => w.Id));
+        Assert.False(card.UseTwoColumnWindows);
+
+        card.SetWideLayout(true);
+        Assert.True(card.UseTwoColumnWindows);
+        card.SetWideLayout(false);
+        Assert.False(card.UseTwoColumnWindows);
+    }
+
+    static ProviderSnapshot AntigravitySnapshot(DateTimeOffset at, DateTimeOffset geminiReset, double geminiWeeklyUsed,
+        DateTimeOffset thirdPartyReset, double thirdPartyWeeklyUsed) => new()
+    {
+        Provider = ProviderId.Antigravity, Source = SourceKind.AntigravityCli, Status = SourceStatus.Ok, ObservedAtUtc = at,
+        Account = null,
+        Windows =
+        [
+            new UsageWindow { Id = "gemini-5h", Group = "Gemini", DisplayName = "5시간 한도", DurationMinutes = 300, UsedPercent = 25, ResetsAtUtc = at.AddHours(2), ObservedAtUtc = at },
+            new UsageWindow { Id = "3p-5h", Group = "Claude·GPT", DisplayName = "5시간 한도", DurationMinutes = 300, UsedPercent = 40, ResetsAtUtc = at.AddHours(2), ObservedAtUtc = at },
+            new UsageWindow { Id = "gemini-weekly", Group = "Gemini", DisplayName = "주간 한도", DurationMinutes = Weekly, UsedPercent = geminiWeeklyUsed, ResetsAtUtc = geminiReset, ObservedAtUtc = at },
+            new UsageWindow { Id = "3p-weekly", Group = "Claude·GPT", DisplayName = "주간 한도", DurationMinutes = Weekly, UsedPercent = thirdPartyWeeklyUsed, ResetsAtUtc = thirdPartyReset, ObservedAtUtc = at },
+        ],
+    };
+
     static ProviderSnapshot Snapshot(DateTimeOffset at, DateTimeOffset reset, double used, int duration) => new()
     {
         Provider = ProviderId.Codex, Source = SourceKind.CodexAppServer, Status = SourceStatus.Ok, ObservedAtUtc = at,

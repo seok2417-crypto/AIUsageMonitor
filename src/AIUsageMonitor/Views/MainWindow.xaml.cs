@@ -33,6 +33,10 @@ public partial class MainWindow : Window
         DevBadge.Visibility = app.IsDevSimulation ? Visibility.Visible : Visibility.Collapsed;
         AddHandler(ButtonBase.ClickEvent, new RoutedEventHandler(OnAnyButtonClick));
         Cards.SizeChanged += (_, _) => UpdateColumns();
+        Cards.ItemContainerGenerator.StatusChanged += (_, _) =>
+        {
+            if (Cards.ItemContainerGenerator.Status == GeneratorStatus.ContainersGenerated) UpdateColumns();
+        };
         Loaded += (_, _) => { UpdateColumns(); NativeUi.ApplyWindowFrame(this, _app.IsDarkTheme); };
         StateChanged += (_, _) => OnStateChanged();
         InputBindings.Add(new KeyBinding(new RelayCommand(RefreshCurrentPage), Key.R, ModifierKeys.Control));
@@ -40,14 +44,36 @@ public partial class MainWindow : Window
         LoadSettingsToUi();
     }
 
-    /// <summary>좁은 창에서는 카드를 세로로 쌓는다.</summary>
+    /// <summary>창 폭에 따라 3열·2열·1열로 반응형 배치하고, 넓은 Antigravity 카드는 내부 2열로 표시한다.</summary>
     void UpdateColumns()
     {
         var panel = FindChild<WrapPanel>(Cards);
         var width = Cards.ActualWidth;
-        if (panel == null || width <= 0) return;
-        var columns = width >= 720 && _app.Cards.Count > 1 ? 2 : 1;
-        panel.ItemWidth = Math.Floor(width / columns);
+        var count = _app.Cards.Count;
+        if (panel == null || width <= 0 || count == 0) return;
+
+        var columns = count >= 3 && width >= 1060 ? 3 : (count >= 2 && width >= 720 ? 2 : 1);
+        panel.ItemWidth = double.NaN;
+
+        var hasWideAgIn3Col = columns == 3 && count == 3 && _app.Cards.Any(c => c.IsAntigravity);
+        var normal3W = hasWideAgIn3Col ? Math.Floor(width / 3.35) : Math.Floor(width / 3);
+        var ag3W = hasWideAgIn3Col ? Math.Floor(width - normal3W * 2) : normal3W;
+        var col2W = Math.Floor(width / 2);
+        var fullW = Math.Floor(width);
+
+        for (int i = 0; i < count; i++)
+        {
+            var card = _app.Cards[i];
+            double cardWidth = columns switch
+            {
+                3 => card.IsAntigravity ? ag3W : normal3W,
+                2 => (count % 2 == 1 && i == count - 1) ? fullW : col2W,
+                _ => fullW,
+            };
+            if (Cards.ItemContainerGenerator.ContainerFromIndex(i) is FrameworkElement container)
+                container.Width = cardWidth;
+            card.SetWideLayout(columns >= 2 && cardWidth >= 500);
+        }
     }
 
     void OnStateChanged()

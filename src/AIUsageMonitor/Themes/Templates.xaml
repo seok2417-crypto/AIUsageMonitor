@@ -38,7 +38,7 @@
 
   <!-- 대시보드: 기간별 한도 한 줄 -->
   <DataTemplate x:Key="DashboardWindow" DataType="{x:Type vm:WindowViewModel}">
-    <Grid Margin="0,0,0,4">
+    <Grid Margin="0,0,0,2">
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto" />
         <RowDefinition Height="Auto" />
@@ -52,50 +52,113 @@
       </Grid.ColumnDefinitions>
 
       <StackPanel Orientation="Horizontal" Grid.ColumnSpan="2">
-        <TextBlock Text="{Binding Name}" Style="{StaticResource Text}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+        <TextBlock Text="{Binding Name}" Style="{StaticResource Text}" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
         <ContentPresenter Content="{Binding}" ContentTemplate="{StaticResource WarningPill}" Margin="8,0,0,0" VerticalAlignment="Center" />
       </StackPanel>
 
-      <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,2,0,0">
-        <TextBlock x:Name="Big" Text="{Binding PercentText}" Style="{StaticResource Number}" FontSize="52" FontWeight="Bold"
+      <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,1,0,0">
+        <TextBlock x:Name="Big" Text="{Binding PercentText}" Style="{StaticResource Number}" FontSize="44" FontWeight="Bold"
                    Foreground="{Binding (v:Accent.Strong), RelativeSource={RelativeSource Self}}" />
-        <TextBlock x:Name="Pct" Text="%" Style="{StaticResource Number}" FontSize="28" FontWeight="Bold" Margin="2,0,0,9" VerticalAlignment="Bottom"
+        <TextBlock x:Name="Pct" Text="%" Style="{StaticResource Number}" FontSize="24" FontWeight="Bold" Margin="2,0,0,7" VerticalAlignment="Bottom"
                    Foreground="{Binding (v:Accent.Strong), RelativeSource={RelativeSource Self}}"
                    Visibility="{Binding HasPercent, Converter={StaticResource BoolToVis}}" />
-        <TextBlock Text="사용" Style="{StaticResource Secondary}" Margin="8,0,0,13" VerticalAlignment="Bottom" />
+        <TextBlock Text="사용" Style="{StaticResource Secondary}" Margin="6,0,0,10" VerticalAlignment="Bottom" />
       </StackPanel>
 
       <!-- 초기화 시각(고정 폭으로 카운트다운 변화에도 레이아웃 유지) -->
-      <StackPanel Grid.Column="1" Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Center" MinWidth="120" Margin="10,0,0,0">
+      <StackPanel Grid.Column="1" Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Center" MinWidth="110" Margin="8,0,0,0">
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-          <TextBlock Text="&#xE823;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,6,0" />
-          <TextBlock Text="초기화" Style="{StaticResource Secondary}" />
+          <TextBlock Text="&#xE823;" Style="{StaticResource Icon}" FontSize="12" Margin="0,0,5,0" />
+          <TextBlock Text="초기화" Style="{StaticResource Secondary}" FontSize="12" />
         </StackPanel>
-        <TextBlock Text="{Binding ResetClock}" Style="{StaticResource Number}" FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap" MaxWidth="170" Margin="0,2,0,0" />
-        <TextBlock Text="{Binding ResetCountdown}" Style="{StaticResource Secondary}" HorizontalAlignment="Right" Typography.NumeralAlignment="Tabular" />
+        <TextBlock Text="{Binding ResetClock}" Style="{StaticResource Number}" FontSize="15.5" FontWeight="SemiBold" HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap" MaxWidth="160" Margin="0,2,0,0" />
+        <TextBlock Text="{Binding ResetCountdown}" Style="{StaticResource Secondary}" FontSize="12.5" HorizontalAlignment="Right" Typography.NumeralAlignment="Tabular" />
       </StackPanel>
 
-      <Grid Grid.Row="2" Grid.ColumnSpan="2" Margin="0,6,0,0">
+      <Grid Grid.Row="2" Grid.ColumnSpan="2" Margin="0,5,0,0">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="*" />
-          <ColumnDefinition Width="Auto" MinWidth="78" />
+          <ColumnDefinition Width="Auto" MinWidth="72" />
         </Grid.ColumnDefinitions>
-        <v:UsageBar Height="10" Fraction="{Binding Fraction}" HasValue="{Binding HasPercent}" VerticalAlignment="Center"
+        <v:UsageBar Height="9" Fraction="{Binding Fraction}" HasValue="{Binding HasPercent}" VerticalAlignment="Center"
                     Fill="{Binding (v:Accent.Brush), RelativeSource={RelativeSource Self}}" Track="{DynamicResource Track}" />
-        <TextBlock Grid.Column="1" Text="{Binding RemainingText}" Style="{StaticResource Tertiary}" HorizontalAlignment="Right" Margin="12,0,0,0"
+        <TextBlock Grid.Column="1" Text="{Binding RemainingText}" Style="{StaticResource Tertiary}" HorizontalAlignment="Right" Margin="10,0,0,0"
                    Typography.NumeralAlignment="Tabular" />
       </Grid>
-      <TextBlock Grid.Row="3" Grid.ColumnSpan="2" Text="{Binding ObservedNote}" Style="{StaticResource Tertiary}" Margin="0,4,0,0" TextWrapping="Wrap" />
+      <TextBlock Grid.Row="3" Grid.ColumnSpan="2" Text="{Binding ObservedNote}" Style="{StaticResource Tertiary}" Margin="0,3,0,0" TextWrapping="Wrap" />
       <Border Grid.Row="4" Grid.ColumnSpan="2" Style="{StaticResource TonePill}" Tag="Warning" CornerRadius="8"
-              Margin="0,8,0,0" Padding="10,6" Visibility="{Binding ForecastText, Converter={StaticResource StrToVis}}">
-        <TextBlock Text="{Binding ForecastText}" FontFamily="{StaticResource UiFont}" FontSize="12.5" TextWrapping="Wrap" />
+              Margin="0,6,0,0" Padding="9,5" Visibility="{Binding ForecastText, Converter={StaticResource StrToVis}}">
+        <TextBlock Text="{Binding ForecastText}" FontFamily="{StaticResource UiFont}" FontSize="12" TextWrapping="Wrap" />
       </Border>
     </Grid>
     <DataTemplate.Triggers>
       <DataTrigger Binding="{Binding IsPrimary}" Value="False">
-        <Setter TargetName="Big" Property="FontSize" Value="40" />
-        <Setter TargetName="Pct" Property="FontSize" Value="22" />
-        <Setter TargetName="Pct" Property="Margin" Value="2,0,0,7" />
+        <Setter TargetName="Big" Property="FontSize" Value="34" />
+        <Setter TargetName="Pct" Property="FontSize" Value="19" />
+        <Setter TargetName="Pct" Property="Margin" Value="2,0,0,5" />
+      </DataTrigger>
+    </DataTemplate.Triggers>
+  </DataTemplate>
+
+  <!-- 대시보드: 넓은 카드(Antigravity 2열)용 컴팩트 한도 항목 -->
+  <DataTemplate x:Key="DashboardWindowCompact" DataType="{x:Type vm:WindowViewModel}">
+    <Grid Margin="0,0,0,2">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
+      </Grid.RowDefinitions>
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*" />
+        <ColumnDefinition Width="Auto" />
+      </Grid.ColumnDefinitions>
+
+      <StackPanel Orientation="Horizontal" Grid.ColumnSpan="2">
+        <TextBlock Text="{Binding Name}" Style="{StaticResource Text}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+        <ContentPresenter Content="{Binding}" ContentTemplate="{StaticResource WarningPill}" Margin="6,0,0,0" VerticalAlignment="Center" />
+      </StackPanel>
+
+      <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,2,0,0">
+        <TextBlock x:Name="Big" Text="{Binding PercentText}" Style="{StaticResource Number}" FontSize="36" FontWeight="Bold"
+                   Foreground="{Binding (v:Accent.Strong), RelativeSource={RelativeSource Self}}" />
+        <TextBlock x:Name="Pct" Text="%" Style="{StaticResource Number}" FontSize="20" FontWeight="Bold" Margin="1,0,0,6" VerticalAlignment="Bottom"
+                   Foreground="{Binding (v:Accent.Strong), RelativeSource={RelativeSource Self}}"
+                   Visibility="{Binding HasPercent, Converter={StaticResource BoolToVis}}" />
+        <TextBlock Text="사용" Style="{StaticResource Secondary}" FontSize="12" Margin="5,0,0,8" VerticalAlignment="Bottom" />
+      </StackPanel>
+
+      <StackPanel Grid.Column="1" Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Center" MinWidth="82" Margin="6,0,0,0">
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+          <TextBlock Text="&#xE823;" Style="{StaticResource Icon}" FontSize="11" Margin="0,0,4,0" />
+          <TextBlock Text="초기화" Style="{StaticResource Secondary}" FontSize="11.5" />
+        </StackPanel>
+        <TextBlock Text="{Binding ResetClock}" Style="{StaticResource Number}" FontSize="13.5" FontWeight="SemiBold" HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap" MaxWidth="126" Margin="0,1,0,0" />
+        <TextBlock Text="{Binding ResetCountdown}" Style="{StaticResource Secondary}" FontSize="11.5" HorizontalAlignment="Right" Typography.NumeralAlignment="Tabular" />
+      </StackPanel>
+
+      <Grid Grid.Row="2" Grid.ColumnSpan="2" Margin="0,5,0,0">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" MinWidth="60" />
+        </Grid.ColumnDefinitions>
+        <v:UsageBar Height="8" Fraction="{Binding Fraction}" HasValue="{Binding HasPercent}" VerticalAlignment="Center"
+                    Fill="{Binding (v:Accent.Brush), RelativeSource={RelativeSource Self}}" Track="{DynamicResource Track}" />
+        <TextBlock Grid.Column="1" Text="{Binding RemainingText}" Style="{StaticResource Tertiary}" FontSize="11.5" HorizontalAlignment="Right" Margin="8,0,0,0"
+                   Typography.NumeralAlignment="Tabular" />
+      </Grid>
+      <TextBlock Grid.Row="3" Grid.ColumnSpan="2" Text="{Binding ObservedNote}" Style="{StaticResource Tertiary}" FontSize="11.5" Margin="0,3,0,0" TextWrapping="Wrap" />
+      <Border Grid.Row="4" Grid.ColumnSpan="2" Style="{StaticResource TonePill}" Tag="Warning" CornerRadius="8"
+              Margin="0,6,0,0" Padding="8,5" Visibility="{Binding ForecastText, Converter={StaticResource StrToVis}}">
+        <TextBlock Text="{Binding ForecastText}" FontFamily="{StaticResource UiFont}" FontSize="11.5" TextWrapping="Wrap" />
+      </Border>
+    </Grid>
+    <DataTemplate.Triggers>
+      <DataTrigger Binding="{Binding IsPrimary}" Value="False">
+        <Setter TargetName="Big" Property="FontSize" Value="30" />
+        <Setter TargetName="Pct" Property="FontSize" Value="17" />
+        <Setter TargetName="Pct" Property="Margin" Value="1,0,0,5" />
       </DataTrigger>
     </DataTemplate.Triggers>
   </DataTemplate>
@@ -111,14 +174,14 @@
         </Grid.RowDefinitions>
 
         <!-- 머리글 -->
-        <Border CornerRadius="14,14,0,0" Background="{Binding (v:Accent.Tint), RelativeSource={RelativeSource Self}}" Padding="24,18,20,14">
+        <Border CornerRadius="14,14,0,0" Background="{Binding (v:Accent.Tint), RelativeSource={RelativeSource Self}}" Padding="20,14,18,12">
           <Grid>
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="*" />
               <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <StackPanel>
-              <TextBlock Text="{Binding Name}" Style="{StaticResource Text}" FontFamily="{StaticResource DisplayFont}" FontSize="26" FontWeight="Bold" />
+              <TextBlock Text="{Binding Name}" Style="{StaticResource Text}" FontFamily="{StaticResource DisplayFont}" FontSize="22" FontWeight="Bold" />
               <TextBlock Text="{Binding AccountLine}" Style="{StaticResource Secondary}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"
                          Visibility="{Binding AccountLine, Converter={StaticResource StrToVis}}" />
             </StackPanel>
@@ -129,14 +192,14 @@
                   <TextBlock Text="{Binding StatusText}" FontFamily="{StaticResource UiFont}" FontSize="12" FontWeight="SemiBold" />
                 </StackPanel>
               </Border>
-              <TextBlock Text="{Binding CheckedText}" Style="{StaticResource Tertiary}" HorizontalAlignment="Right" Margin="0,6,0,0" />
+              <TextBlock Text="{Binding CheckedText}" Style="{StaticResource Tertiary}" HorizontalAlignment="Right" Margin="0,5,0,0" />
             </StackPanel>
           </Grid>
         </Border>
 
         <!-- 본문 -->
-        <StackPanel Grid.Row="1" Margin="24,16,20,8">
-          <Border Style="{StaticResource TonePill}" Tag="Warning" CornerRadius="8" Padding="10,7" Margin="0,0,0,12"
+        <StackPanel Grid.Row="1" Margin="20,14,18,6">
+          <Border Style="{StaticResource TonePill}" Tag="Warning" CornerRadius="8" Padding="10,7" Margin="0,0,0,10"
                   Visibility="{Binding HasBanner, Converter={StaticResource BoolToVis}}">
             <DockPanel>
               <TextBlock DockPanel.Dock="Left" Text="&#xE7BA;" FontFamily="{StaticResource IconFont}" FontSize="12" Margin="0,2,8,0" VerticalAlignment="Top" />
@@ -144,18 +207,42 @@
             </DockPanel>
           </Border>
 
-          <ItemsControl ItemsSource="{Binding Windows}" ItemTemplate="{StaticResource DashboardWindow}" Focusable="False"
-                        Visibility="{Binding HasData, Converter={StaticResource BoolToVis}}">
-            <ItemsControl.ItemContainerStyle>
-              <Style TargetType="ContentPresenter">
-                <Setter Property="Margin" Value="0,0,0,14" />
-              </Style>
-            </ItemsControl.ItemContainerStyle>
-          </ItemsControl>
+          <!-- 기본(1열) 한도 목록 -->
+          <Grid Visibility="{Binding HasData, Converter={StaticResource BoolToVis}}">
+            <ItemsControl ItemsSource="{Binding Windows}" ItemTemplate="{StaticResource DashboardWindow}" Focusable="False"
+                          Visibility="{Binding UseTwoColumnWindows, Converter={StaticResource BoolToVisInv}}">
+              <ItemsControl.ItemContainerStyle>
+                <Style TargetType="ContentPresenter">
+                  <Setter Property="Margin" Value="0,0,0,12" />
+                </Style>
+              </ItemsControl.ItemContainerStyle>
+            </ItemsControl>
+
+            <!-- 넓은 폭 Antigravity(2열: Gemini 열 | Claude·GPT 열) -->
+            <ItemsControl ItemsSource="{Binding WindowGroups}" Focusable="False" Margin="-8,0"
+                          Visibility="{Binding UseTwoColumnWindows, Converter={StaticResource BoolToVis}}">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <UniformGrid Columns="2" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate DataType="{x:Type vm:WindowGroupViewModel}">
+                  <ItemsControl ItemsSource="{Binding Windows}" ItemTemplate="{StaticResource DashboardWindowCompact}" Focusable="False" Margin="8,0">
+                    <ItemsControl.ItemContainerStyle>
+                      <Style TargetType="ContentPresenter">
+                        <Setter Property="Margin" Value="0,0,0,12" />
+                      </Style>
+                    </ItemsControl.ItemContainerStyle>
+                  </ItemsControl>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Grid>
 
           <!-- 데이터 없음 / 연결 안내 -->
-          <StackPanel Visibility="{Binding HasData, Converter={StaticResource BoolToVisInv}}" Margin="0,12,0,16">
-            <TextBlock Text="{Binding EmptyTitle}" Style="{StaticResource Text}" FontSize="17" FontWeight="SemiBold" TextWrapping="Wrap" />
+          <StackPanel Visibility="{Binding HasData, Converter={StaticResource BoolToVisInv}}" Margin="0,10,0,14">
+            <TextBlock Text="{Binding EmptyTitle}" Style="{StaticResource Text}" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap" />
             <TextBlock Text="{Binding EmptyMessage}" Style="{StaticResource Secondary}" TextWrapping="Wrap" Margin="0,6,0,0" LineHeight="20" />
           </StackPanel>
 
@@ -165,7 +252,7 @@
           </Button>
         </StackPanel>
 
-        <TextBlock Grid.Row="2" Text="{Binding SourceNote}" Style="{StaticResource Tertiary}" Margin="24,0,20,14" TextTrimming="CharacterEllipsis" />
+        <TextBlock Grid.Row="2" Text="{Binding SourceNote}" Style="{StaticResource Tertiary}" Margin="20,0,18,12" TextTrimming="CharacterEllipsis" />
       </Grid>
     </Border>
   </DataTemplate>
@@ -198,7 +285,7 @@
 
   <!-- 트레이: 구간 -->
   <DataTemplate x:Key="TrayWindow" DataType="{x:Type vm:WindowViewModel}">
-    <StackPanel Margin="0,0,14,0">
+    <StackPanel Margin="0,0,14,10">
       <TextBlock Text="{Binding Name}" Style="{StaticResource Secondary}" FontSize="12" TextTrimming="CharacterEllipsis" />
       <StackPanel Orientation="Horizontal" Margin="0,1,0,0">
         <TextBlock Text="{Binding PercentText}" Style="{StaticResource Number}" FontSize="26" FontWeight="Bold"
@@ -222,7 +309,7 @@
 
   <!-- 트레이: 제공자 -->
   <DataTemplate x:Key="TrayCard" DataType="{x:Type vm:ProviderCardViewModel}">
-    <Border Style="{StaticResource ProviderAccentHost}" CornerRadius="12" Padding="16,12,10,12" Margin="0,0,0,10">
+    <Border Style="{StaticResource ProviderAccentHost}" CornerRadius="12" Padding="16,12,10,4" Margin="0,0,0,10">
       <StackPanel>
         <Grid Margin="0,0,0,8">
           <Grid.ColumnDefinitions>
