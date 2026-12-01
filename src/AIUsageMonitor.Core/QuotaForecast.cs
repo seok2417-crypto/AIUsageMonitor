@@ -111,10 +111,19 @@ internal sealed class QuotaForecast(IEnumerable<QuotaSeries>? saved = null)
     QuotaSeries? Find(ProviderId provider, UsageWindow window, SourceKind source) =>
         _series.Find(s => s.Provider == provider && s.WindowId == window.Id && s.Source == source);
 
-    static string? AccountHash(ProviderSnapshot snapshot) =>
-        snapshot.Status == SourceStatus.Ok && !snapshot.IsLastKnown && snapshot.Provider is ProviderId.Codex or ProviderId.Claude &&
-        snapshot.Account is { Key: { Length: > 0 } key } account
-            ? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{key}\0{account.Plan}"))) : null;
+    static string? AccountHash(ProviderSnapshot snapshot)
+    {
+        if (snapshot.Status != SourceStatus.Ok || snapshot.IsLastKnown) return null;
+        if (snapshot.Provider is ProviderId.Codex or ProviderId.Claude)
+            return snapshot.Account is { Key: { Length: > 0 } key } account ? Hash($"{key}\0{account.Plan}") : null;
+        if (snapshot.Provider == ProviderId.Antigravity)
+            return snapshot.Account is { Key: { Length: > 0 } key } account
+                ? Hash($"{key}\0{account.Plan}")
+                : Hash("antigravity:local");
+        return null;
+    }
+
+    static string Hash(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
 
     static bool TryRead(ProviderSnapshot snapshot, UsageWindow window, DateTimeOffset now, out QuotaObservation observation)
     {

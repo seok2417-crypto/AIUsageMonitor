@@ -23,14 +23,15 @@ public sealed class DevSimulationCollector : IUsageCollector
         var now = DateTimeOffset.UtcNow;
         if (Provider == ProviderId.Antigravity)
         {
+            var highAg = _scenario == "high";
             UsageWindow Quota(string id, string group, string label, long minutes, double used) => new()
             {
                 Id = id, Group = group, DisplayName = label, DurationMinutes = minutes, UsedPercent = used,
                 ResetsAtUtc = now + TimeSpan.FromMinutes(minutes / 2), ObservedAtUtc = now,
             };
             return CollectResult.Ok(SourceKind.DevSimulation, null,
-            [Quota("gemini-5h", "Gemini", "5시간 한도", 300, 28), Quota("3p-5h", "Claude·GPT", "5시간 한도", 300, 43),
-             Quota("gemini-weekly", "Gemini", "주간 한도", 10080, 19), Quota("3p-weekly", "Claude·GPT", "주간 한도", 10080, 36)], now);
+            [Quota("gemini-5h", "Gemini", "5시간 한도", 300, highAg ? 84 : 28), Quota("3p-5h", "Claude·GPT", "5시간 한도", 300, highAg ? 96 : 43),
+             Quota("gemini-weekly", "Gemini", "주간 한도", 10080, highAg ? 82 : 19), Quota("3p-weekly", "Claude·GPT", "주간 한도", 10080, highAg ? 91 : 68)], now);
         }
         var codex = Provider == ProviderId.Codex;
         switch (_scenario)

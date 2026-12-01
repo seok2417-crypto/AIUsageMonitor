@@ -88,10 +88,17 @@ public sealed class WindowViewModel : Observable
     }
 }
 
+public sealed class WindowGroupViewModel
+{
+    public string Name { get; }
+    public ObservableCollection<WindowViewModel> Windows { get; } = new();
+    public WindowGroupViewModel(string name) => Name = name;
+}
+
 public sealed class ProviderCardViewModel : Observable
 {
     string _account = "", _statusText = "", _statusGlyph = "", _checked = "", _emptyTitle = "", _emptyMessage = "", _actionText = "", _note = "", _banner = "";
-    bool _hasData, _isVisible = true, _hasAction, _isRefreshing, _hasBanner, _isLastKnown;
+    bool _hasData, _isVisible = true, _hasAction, _isRefreshing, _hasBanner, _isLastKnown, _preferWide, _useTwoColumnWindows;
     Tone _statusTone;
 
     public ProviderCardViewModel(ProviderId p) { Provider = p; Name = ProviderInfo.Name(p); }
@@ -101,6 +108,43 @@ public sealed class ProviderCardViewModel : Observable
     public bool IsClaude => Provider == ProviderId.Claude;
     public bool IsAntigravity => Provider == ProviderId.Antigravity;
     public ObservableCollection<WindowViewModel> Windows { get; } = new();
+    public ObservableCollection<WindowGroupViewModel> WindowGroups { get; } = new();
+    public bool UseTwoColumnWindows { get => _useTwoColumnWindows; private set => Set(ref _useTwoColumnWindows, value); }
+
+    public void SetWideLayout(bool wide)
+    {
+        _preferWide = wide;
+        UseTwoColumnWindows = IsAntigravity && _preferWide && WindowGroups.Count >= 2;
+    }
+
+    /// <summary>
+    /// Antigravity 한도를 모델 그룹별(Gemini → Claude·GPT)로 묶고, 각 그룹 안에서 5시간 → 주간 순으로 정렬한다.
+    /// 트레이 팝업(2x2)과 대시보드(세로/2열)가 동일한 정렬 기준을 공유한다.
+    /// </summary>
+    internal static IReadOnlyList<UsageWindow> OrderWindows(ProviderId provider, IReadOnlyList<UsageWindow> windows)
+    {
+        if (provider != ProviderId.Antigravity || windows.Count <= 1) return windows;
+        var seenOrder = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var w in windows)
+        {
+            var g = w.Group ?? "";
+            if (!seenOrder.ContainsKey(g)) seenOrder[g] = seenOrder.Count;
+        }
+        static int GroupRank(string? group) => group switch
+        {
+            "Gemini" => 0,
+            "Claude·GPT" => 1,
+            _ => 2,
+        };
+        return windows
+            .Select((w, index) => (w, index))
+            .OrderBy(x => GroupRank(x.w.Group))
+            .ThenBy(x => seenOrder[x.w.Group ?? ""])
+            .ThenBy(x => x.w.DurationMinutes ?? long.MaxValue)
+            .ThenBy(x => x.index)
+            .Select(x => x.w)
+            .ToList();
+    }
 
     public string AccountLine { get => _account; set => Set(ref _account, value); }
     public string StatusText { get => _statusText; set => Set(ref _statusText, value); }
@@ -240,15 +284,51 @@ public sealed class ProviderCardViewModel : Observable
         };
 
         // 구간 목록 제자리 갱신(포커스·스크롤 유지)
-        var windows = s.Windows;
+        var windows = OrderWindows(Provider, s.Windows);
         while (Windows.Count > windows.Count) Windows.RemoveAt(Windows.Count - 1);
         for (int i = 0; i < windows.Count; i++)
         {
             if (i >= Windows.Count) Windows.Add(new WindowViewModel());
             var w = windows[i];
             var forecast = forecasts != null && forecasts.TryGetValue(w.Id, out var outlook) ? outlook : null;
-            Windows[i].Update(w, i == 0, now, tz, s.ObservedAtUtc, s.Source, forecast);
+            var isPrimary = i == 0 || (IsAntigravity && !string.Equals(w.Group, windows[i - 1].Group, StringComparison.Ordinal));
+            Windows[i].Update(w, isPrimary, now, tz, s.ObservedAtUtc, s.Source, forecast);
         }
+        SyncWindowGroups(windows);
+    }
+
+    void SyncWindowGroups(IReadOnlyList<UsageWindow> ordered)
+    {
+        if (!IsAntigravity || ordered.Count <= 2)
+        {
+            if (WindowGroups.Count > 0) WindowGroups.Clear();
+            UseTwoColumnWindows = false;
+            return;
+        }
+        var grouped = new List<(string name, List<WindowViewModel> items)>();
+        for (int i = 0; i < ordered.Count; i++)
+        {
+            var g = ordered[i].Group ?? "";
+            if (grouped.Count == 0 || !string.Equals(grouped[^1].name, g, StringComparison.Ordinal))
+                grouped.Add((g, [Windows[i]]));
+            else
+                grouped[^1].items.Add(Windows[i]);
+        }
+        var sameShape = grouped.Count == WindowGroups.Count &&
+            Enumerable.Range(0, grouped.Count).All(idx =>
+                WindowGroups[idx].Name == grouped[idx].name &&
+                WindowGroups[idx].Windows.SequenceEqual(grouped[idx].items));
+        if (!sameShape)
+        {
+            WindowGroups.Clear();
+            foreach (var (name, items) in grouped)
+            {
+                var groupVm = new WindowGroupViewModel(name);
+                foreach (var item in items) groupVm.Windows.Add(item);
+                WindowGroups.Add(groupVm);
+            }
+        }
+        UseTwoColumnWindows = _preferWide && WindowGroups.Count >= 2;
     }
 }
 

@@ -57,18 +57,18 @@
 
       <!-- 개요 -->
       <ScrollViewer x:Name="OverviewPage" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
-        <StackPanel Margin="24,4,24,24">
-          <Grid Margin="8,0,8,18">
+        <StackPanel Margin="24,4,24,16">
+          <Grid Margin="8,0,8,12">
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="*" />
               <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <StackPanel>
-              <TextBlock Text="사용량 한눈에 보기" Style="{StaticResource Text}" FontFamily="{StaticResource DisplayFont}" FontSize="32" FontWeight="Bold" />
-              <TextBlock Text="연결한 서비스의 구독 사용 한도와 초기화 시각을 확인하세요." Style="{StaticResource Secondary}" FontSize="15" Margin="0,6,0,0" TextWrapping="Wrap" />
+              <TextBlock Text="사용량 한눈에 보기" Style="{StaticResource Text}" FontFamily="{StaticResource DisplayFont}" FontSize="28" FontWeight="Bold" />
+              <TextBlock Text="연결한 서비스의 구독 사용 한도와 초기화 시각을 확인하세요." Style="{StaticResource Secondary}" FontSize="14" Margin="0,4,0,0" TextWrapping="Wrap" />
             </StackPanel>
             <StackPanel Grid.Column="1" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="16,0,0,2">
-              <Button x:Name="RefreshButton" AutomationProperties.Name="새로고침" Style="{StaticResource SubtleButton}" Click="Refresh_Click" HorizontalAlignment="Right" ToolTip="두 서비스를 지금 다시 확인 (Ctrl+R / F5)">
+              <Button x:Name="RefreshButton" AutomationProperties.Name="새로고침" Style="{StaticResource SubtleButton}" Click="Refresh_Click" HorizontalAlignment="Right" ToolTip="연결된 서비스를 지금 다시 확인 (Ctrl+R / F5)">
                 <StackPanel Orientation="Horizontal">
                   <TextBlock x:Name="RefreshGlyph" Text="&#xE72C;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" Foreground="{DynamicResource TextPrimary}" RenderTransformOrigin="0.5,0.5">
                     <TextBlock.RenderTransform><RotateTransform x:Name="RefreshSpin" /></TextBlock.RenderTransform>
@@ -89,19 +89,19 @@
           </ItemsControl>
 
           <!-- 다가오는 초기화 -->
-          <Border Style="{StaticResource Card}" Margin="8,8,8,0" Padding="24,18">
+          <Border Style="{StaticResource Card}" Margin="8,6,8,0" Padding="20,14">
             <Grid>
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
               </Grid.ColumnDefinitions>
               <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,24,0">
-                <Border Width="40" Height="40" CornerRadius="20" Background="{DynamicResource NeutralBg}" Margin="0,0,14,0">
-                  <TextBlock Text="&#xE823;" Style="{StaticResource Icon}" FontSize="18" HorizontalAlignment="Center" Foreground="{DynamicResource TextPrimary}" />
+                <Border Width="38" Height="38" CornerRadius="19" Background="{DynamicResource NeutralBg}" Margin="0,0,12,0">
+                  <TextBlock Text="&#xE823;" Style="{StaticResource Icon}" FontSize="17" HorizontalAlignment="Center" Foreground="{DynamicResource TextPrimary}" />
                 </Border>
                 <StackPanel VerticalAlignment="Center">
-                  <TextBlock Text="다가오는 초기화" Style="{StaticResource Text}" FontSize="17" FontWeight="SemiBold" />
-                  <TextBlock Text="가까운 순서 · 제공자와 한도 구분" Style="{StaticResource Secondary}" Margin="0,3,0,0" />
+                  <TextBlock Text="다가오는 초기화" Style="{StaticResource Text}" FontSize="16" FontWeight="SemiBold" />
+                  <TextBlock Text="가까운 순서 · 제공자와 한도 구분" Style="{StaticResource Secondary}" Margin="0,2,0,0" />
                 </StackPanel>
               </StackPanel>
               <ItemsControl x:Name="Resets" Grid.Column="1" ItemTemplate="{StaticResource ResetItem}" Focusable="False" VerticalAlignment="Center">
@@ -115,7 +115,7 @@
             </Grid>
           </Border>
 
-          <TextBlock x:Name="FooterText" Style="{StaticResource Tertiary}" Margin="10,14,10,0" TextWrapping="Wrap" />
+          <TextBlock x:Name="FooterText" Style="{StaticResource Tertiary}" Margin="10,10,10,0" TextWrapping="Wrap" />
         </StackPanel>
       </ScrollViewer>
 
