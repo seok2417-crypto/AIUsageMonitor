@@ -127,13 +127,25 @@ public sealed class UsageMonitor : IAsyncDisposable
 
     TimeSpan IntervalFor(Runtime rt) => IntervalForUnlocked(rt, Foreground);
 
-    TimeSpan IntervalForUnlocked(Runtime rt, bool fg)
+    TimeSpan IntervalForUnlocked(Runtime rt, bool fg) => PollInterval(rt.Collector.Provider, fg, _settings().ClaudeDirectQuery);
+
+    /// <summary>
+    /// 정기 확인 주기. Antigravity도 Codex와 같은 주기(창 1분·트레이 3분)를 쓴다.
+    /// 예전에는 Antigravity만 창 표시 여부와 관계없이 5분 고정이라, 창을 열어도 최대 5분 동안 갱신되지 않았다.
+    /// agy 조회 한 번은 약 5초 걸리는 단발 프로세스이고, 수집기·모니터 모두 동시 실행을 한 개로 제한한다.
+    /// </summary>
+    internal static TimeSpan PollInterval(ProviderId provider, bool foreground, bool claudeDirect)
     {
-        if (rt.Collector.Provider == ProviderId.Claude && _settings().ClaudeDirectQuery)
-            return fg ? ClaudeDirectMinGap : TimeSpan.FromMinutes(5);
-        if (rt.Collector.Provider == ProviderId.Antigravity) return TimeSpan.FromMinutes(5);
-        return fg ? ForegroundInterval : BackgroundInterval;
+        if (provider == ProviderId.Claude && claudeDirect)
+            return foreground ? ClaudeDirectMinGap : TimeSpan.FromMinutes(5);
+        return foreground ? ForegroundInterval : BackgroundInterval;
     }
+
+    /// <summary>
+    /// 로컬 활동 신호(Antigravity 대화 기록 변경)로 앞당기는 원격 조회의 최소 간격. 대화 중에는 기록이 몇 초마다 바뀌므로
+    /// 신호마다 agy를 띄우지 않고 이 간격으로 묶는다.
+    /// </summary>
+    internal static readonly TimeSpan AntigravityActivityMinGap = TimeSpan.FromSeconds(30);
 
     bool Enabled(ProviderId p) => _settings().IsProviderShown(p);
 
@@ -214,8 +226,23 @@ public sealed class UsageMonitor : IAsyncDisposable
             }
             lock (_lock)
             {
-                if (rt.InFlight != null) { rt.NextDueUtc = DateTimeOffset.UtcNow; return; }
-                if (DateTimeOffset.UtcNow - rt.LastStartUtc < TimeSpan.FromSeconds(3)) { rt.NextDueUtc = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(3); return; }
+                var now = DateTimeOffset.UtcNow;
+                if (rt.Collector.Provider == ProviderId.Antigravity)
+                {
+                    // 진행 중이거나 최근에 조회했으면 다음 예약만 최소 간격 시점으로 앞당긴다(백오프·재시도 시각보다 앞당기지는 않는다).
+                    var allowed = Max(rt.LastStartUtc + AntigravityActivityMinGap, now);
+                    if (rt.State.Current.NextRetryUtc is DateTimeOffset retry) allowed = Max(allowed, retry);
+                    if (rt.InFlight != null || allowed > now)
+                    {
+                        if (allowed < rt.NextDueUtc) rt.NextDueUtc = allowed;
+                        return;
+                    }
+                }
+                else
+                {
+                    if (rt.InFlight != null) { rt.NextDueUtc = now; return; }
+                    if (now - rt.LastStartUtc < TimeSpan.FromSeconds(3)) { rt.NextDueUtc = now + TimeSpan.FromSeconds(3); return; }
+                }
             }
             StartRefresh(rt, DateTimeOffset.UtcNow);
         }, TaskScheduler.Default);

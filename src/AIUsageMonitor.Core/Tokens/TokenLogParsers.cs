@@ -9,12 +9,52 @@ namespace AIUsageMonitor.Core.Tokens;
 // https://github.com/ccusage/ccusage/tree/main/rust/adapters
 internal static class TokenLogParsers
 {
-    public static bool MightContainUsage(TokenProvider provider, ReadOnlySpan<byte> line) =>
-        provider == TokenProvider.ClaudeCode
-            ? line.IndexOf("\"usage\""u8) >= 0
-            : line.IndexOf("\"token_count\""u8) >= 0 || line.IndexOf("\"token_usage_record\""u8) >= 0 ||
-              line.IndexOf("\"turn_context\""u8) >= 0 || line.IndexOf("\"session_meta\""u8) >= 0 ||
-              line.IndexOf("\"compacted\""u8) >= 0 || line.IndexOf("\"thread_settings_applied\""u8) >= 0;
+    public static bool MightContainUsage(TokenProvider provider, ReadOnlySpan<byte> line) => provider switch
+    {
+        TokenProvider.ClaudeCode => line.IndexOf("\"usage\""u8) >= 0,
+        TokenProvider.Antigravity => line.IndexOf("\"output_tokens\""u8) >= 0 ||
+                                     line.IndexOf("\"input_tokens\""u8) >= 0 ||
+                                     line.IndexOf("\"cache_read_tokens\""u8) >= 0,
+        _ => line.IndexOf("\"token_count\""u8) >= 0 || line.IndexOf("\"token_usage_record\""u8) >= 0 ||
+             line.IndexOf("\"turn_context\""u8) >= 0 || line.IndexOf("\"session_meta\""u8) >= 0 ||
+             line.IndexOf("\"compacted\""u8) >= 0 || line.IndexOf("\"thread_settings_applied\""u8) >= 0
+    };
+
+    /// <summary>
+    /// Antigravity 대화 기록(brain/&lt;대화 ID&gt;/.system_generated/logs/transcript.jsonl)의 모델 응답 한 줄.
+    /// 형식: {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"…Z","model":"gemini-…",
+    /// "input_tokens":n,"cache_read_tokens":n,"output_tokens":n,…}. input_tokens는 캐시 읽기를 뺀 일반 입력이다.
+    /// 본문·도구 인자는 읽지 않는다.
+    /// </summary>
+    public static void ReadAntigravity(JsonElement row, string conversationId, List<TokenUsage> entries)
+    {
+        if (row.ValueKind != JsonValueKind.Object) return;
+        if (!Has(row, "input_tokens") && !Has(row, "output_tokens") && !Has(row, "cache_read_tokens")) return;
+        if (Text(row, "source") is { } source && source != "MODEL") return;
+        var counts = new TokenCounts(ReadNumber(row, "input_tokens"), ReadNumber(row, "output_tokens"),
+            ReadNumber(row, "cache_read_tokens"), ReadNumber(row, "cache_write_tokens") + ReadNumber(row, "cache_creation_tokens"));
+        if (counts.Total == 0) return;
+        if (!TryTime(row, "created_at", out var time) && !TryTime(row, "timestamp", out time))
+            throw new JsonException("Missing usage timestamp.");
+        var step = Field(row, "step_index");
+        string? key = step.ValueKind == JsonValueKind.Number && step.TryGetInt64(out var index)
+            ? Key($"antigravity\0{conversationId}\0{index}") : null;
+        entries.Add(new TokenUsage(time, Text(row, "model") ?? "", counts, key));
+
+        static bool Has(JsonElement obj, string name) => obj.TryGetProperty(name, out _);
+    }
+
+    /// <summary>같은 대화의 같은 단계가 여러 번(재기록·다른 기록 폴더) 남으면 가장 큰 값 하나만 센다.</summary>
+    public static IEnumerable<TokenUsage> DistinctAntigravity(IEnumerable<TokenUsage> entries)
+    {
+        var byStep = new Dictionary<string, TokenUsage>(StringComparer.Ordinal);
+        foreach (var entry in entries)
+        {
+            if (entry.Key is { } key) KeepBest(byStep, key, entry);
+            else yield return entry;
+        }
+        foreach (var entry in byStep.Values) yield return entry;
+    }
 
     public static void ReadClaude(JsonElement row, string fallbackSession, List<TokenUsage> entries)
     {

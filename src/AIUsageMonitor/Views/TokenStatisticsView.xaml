@@ -55,7 +55,7 @@
         </Grid.ColumnDefinitions>
         <StackPanel>
           <TextBlock Text="토큰 통계" Style="{StaticResource Text}" FontFamily="{StaticResource DisplayFont}" FontSize="32" FontWeight="Bold" />
-          <TextBlock x:Name="SourceInfo" Text="이 PC에 남은 Codex 및 Claude Code 기록" Style="{StaticResource Secondary}"
+          <TextBlock x:Name="SourceInfo" Text="이 PC에 남은 Codex, Claude Code, Antigravity 기록" Style="{StaticResource Secondary}"
                      FontSize="14" TextWrapping="Wrap" Margin="0,5,0,0" />
         </StackPanel>
         <Button x:Name="TokenRefresh" Grid.Column="1" Click="Refresh_Click" Content="새로고침"
@@ -82,6 +82,7 @@
           <ColumnDefinition Width="*" />
           <ColumnDefinition Width="*" />
           <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
         <Border Style="{StaticResource TokenCard}" Margin="0,0,8,0">
           <StackPanel>
@@ -95,10 +96,17 @@
             <TextBlock x:Name="CodexNumber" Text="—" Style="{StaticResource TokenNumber}" />
           </StackPanel>
         </Border>
-        <Border Grid.Column="2" Style="{StaticResource TokenCard}">
+        <Border Grid.Column="2" Style="{StaticResource TokenCard}" Margin="0,0,8,0">
           <StackPanel>
             <TextBlock Text="Claude Code" Style="{StaticResource Secondary}" />
             <TextBlock x:Name="ClaudeNumber" Text="—" Style="{StaticResource TokenNumber}" />
+          </StackPanel>
+        </Border>
+        <Border Grid.Column="3" Style="{StaticResource TokenCard}">
+          <StackPanel>
+            <TextBlock Text="Antigravity" Style="{StaticResource Secondary}" />
+            <TextBlock x:Name="AntigravityNumber" Text="—" Style="{StaticResource TokenNumber}" />
+            <TextBlock x:Name="AntigravityBreakdown" Style="{StaticResource Tertiary}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
           </StackPanel>
         </Border>
       </Grid>

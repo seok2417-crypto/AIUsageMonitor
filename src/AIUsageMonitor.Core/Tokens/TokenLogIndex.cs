@@ -6,7 +6,12 @@ using ZstdSharp;
 namespace AIUsageMonitor.Core.Tokens;
 
 /// <summary>Indexes only token metadata. All file access is synchronous and belongs on a worker thread.</summary>
-internal sealed class TokenLogIndex(string cachePath, string codexHome, string claudeHome, TimeZoneInfo timeZone)
+/// <param name="antigravityBrainRoots">
+/// Antigravity 대화 폴더 목록(예: %USERPROFILE%\.gemini\antigravity-cli\brain). 각 대화의
+/// &lt;대화 ID&gt;\.system_generated\logs\transcript.jsonl만 읽는다. null이면 Antigravity를 집계하지 않는다.
+/// </param>
+internal sealed class TokenLogIndex(string cachePath, string codexHome, string claudeHome, TimeZoneInfo timeZone,
+    IReadOnlyList<string>? antigravityBrainRoots = null)
 {
     const int Version = 3;
     const int BufferSize = 128 * 1024;
@@ -90,7 +95,31 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
 
         foreach (var file in FindFiles(Path.Combine(claudeHome, "projects"), "*.jsonl"))
             yield return (file, TokenProvider.ClaudeCode);
+
+        // Antigravity: 대화 폴더 바로 아래만 본다. 작업 폴더(scratch 등)는 재귀 탐색하지 않는다.
+        var conversations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var root in antigravityBrainRoots ?? [])
+        {
+            var brain = new DirectoryInfo(root);
+            if (!brain.Exists || brain.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+            IEnumerable<DirectoryInfo> folders;
+            try { folders = brain.EnumerateDirectories("*", Shallow).ToArray(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+            foreach (var folder in folders)
+            {
+                var transcript = new FileInfo(Path.Combine(folder.FullName, ".system_generated", "logs", "transcript.jsonl"));
+                if (transcript.Exists && !transcript.Attributes.HasFlag(FileAttributes.ReparsePoint) && conversations.Add(folder.Name))
+                    yield return (transcript, TokenProvider.Antigravity);
+            }
+        }
     }
+
+    static readonly EnumerationOptions Shallow = new()
+    {
+        RecurseSubdirectories = false,
+        AttributesToSkip = FileAttributes.ReparsePoint,
+        IgnoreInaccessible = true
+    };
 
     static IEnumerable<FileInfo> FindFiles(string root, string pattern)
     {
@@ -144,6 +173,8 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
         var dropping = false;
         var bytesRead = state.Offset;
         var session = Path.GetFileNameWithoutExtension(file.Name);
+        // Antigravity 기록 파일명은 항상 transcript.jsonl이므로 대화 ID(폴더 이름)를 쓴다.
+        if (state.Provider == TokenProvider.Antigravity) session = file.Directory?.Parent?.Parent?.Name ?? session;
         try
         {
             while (remaining > 0)
@@ -207,6 +238,8 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
                 using var json = JsonDocument.Parse(bytes);
                 if (state.Provider == TokenProvider.Codex)
                     TokenLogParsers.ReadCodex(json.RootElement, state.Codex, state.Entries);
+                else if (state.Provider == TokenProvider.Antigravity)
+                    TokenLogParsers.ReadAntigravity(json.RootElement, session, state.Entries);
                 else
                     TokenLogParsers.ReadClaude(json.RootElement, session, state.Entries);
             }
@@ -233,6 +266,10 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
 
         var claude = files.Where(file => file.Provider == TokenProvider.ClaudeCode).SelectMany(file => file.Entries);
         foreach (var entry in TokenLogParsers.DistinctClaude(claude)) Add(TokenProvider.ClaudeCode, entry);
+
+        var antigravity = files.Where(file => file.Provider == TokenProvider.Antigravity).SelectMany(file => file.Entries);
+        foreach (var entry in TokenLogParsers.DistinctAntigravity(antigravity))
+            Add(TokenProviders.ForAntigravityModel(entry.Model), entry);
 
         return new TokenStatisticsData(totals.Select(pair =>
             new TokenDay(pair.Key.Date, pair.Key.Provider, pair.Key.Model, pair.Value)).ToArray(),

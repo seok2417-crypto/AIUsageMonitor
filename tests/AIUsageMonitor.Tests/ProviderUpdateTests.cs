@@ -93,6 +93,105 @@ public sealed class ProviderUpdateTests
         Assert.Equal(CollectErrorKind.FormatChanged, AntigravityQuotaParser.Parse("""{"status":"SUCCESS","response":"text"}""", now).Error);
     }
 
+    [Fact]
+    public void Antigravity_poll_interval_matches_codex_for_foreground_and_background()
+    {
+        Assert.Equal(UsageMonitor.ForegroundInterval, UsageMonitor.PollInterval(ProviderId.Antigravity, foreground: true, claudeDirect: false));
+        Assert.Equal(UsageMonitor.BackgroundInterval, UsageMonitor.PollInterval(ProviderId.Antigravity, foreground: false, claudeDirect: false));
+        Assert.Equal(UsageMonitor.ClaudeDirectMinGap, UsageMonitor.PollInterval(ProviderId.Claude, foreground: true, claudeDirect: true));
+    }
+
+    [Theory]
+    [InlineData("conv.db", true)]
+    [InlineData("conv.db-wal", true)]
+    [InlineData("conv.pb", true)]
+    [InlineData("conv.db-shm", false)]
+    [InlineData("cli.log", false)]
+    [InlineData(null, false)]
+    public void Antigravity_activity_filter_tracks_only_conversation_files(string? fileName, bool expected) =>
+        Assert.Equal(expected, AntigravityCollector.IsConversationFile(fileName));
+
+    [Fact]
+    public async Task Antigravity_activity_signals_are_throttled_and_stopped_after_dispose()
+    {
+        var now = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero);
+        var signals = 0;
+        var collector = new AntigravityCollector([], () => now);
+        collector.DataMayHaveChanged += (_, _) => signals++;
+
+        Assert.True(collector.SignalActivity());
+        Assert.False(collector.SignalActivity());
+        now = now.AddSeconds(9);
+        Assert.False(collector.SignalActivity());
+        now = now.AddSeconds(1);
+        Assert.True(collector.SignalActivity());
+        Assert.Equal(2, signals);
+
+        await collector.DisposeAsync();
+        now = now.AddMinutes(1);
+        Assert.False(collector.SignalActivity());
+        Assert.Equal(2, signals);
+    }
+
+    [Theory]
+    [InlineData(1, "", "Error: 429 Too Many Requests", CollectErrorKind.RateLimited)]
+    [InlineData(1, "", "RESOURCE_EXHAUSTED: quota check rate limited", CollectErrorKind.RateLimited)]
+    [InlineData(1, "", "Authentication required. Please log in.", CollectErrorKind.AuthRequired)]
+    public void Antigravity_interpret_classifies_rate_limit_and_auth_errors(int code, string output, string error, CollectErrorKind expected)
+    {
+        var result = AntigravityCollector.Interpret(code, output, error, DateTimeOffset.UtcNow);
+        Assert.False(result.Success);
+        Assert.Equal(expected, result.Error);
+        if (expected == CollectErrorKind.RateLimited)
+            Assert.True(result.RetryAfter > TimeSpan.Zero);
+    }
+
+    [Fact]
+    public async Task Antigravity_monitor_coalesces_signals_and_prevents_concurrent_runs()
+    {
+        var inFlight = 0;
+        var maxConcurrent = 0;
+        var calls = 0;
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var collector = new FakeAntigravityCollector(async ct =>
+        {
+            var current = Interlocked.Increment(ref inFlight);
+            Interlocked.Exchange(ref maxConcurrent, Math.Max(Volatile.Read(ref maxConcurrent), current));
+            var n = Interlocked.Increment(ref calls);
+            if (n == 1) await gate.Task.WaitAsync(ct);
+            Interlocked.Decrement(ref inFlight);
+            return CollectResult.Ok(SourceKind.AntigravityCli, null,
+                [new UsageWindow { Id = "gemini-5h", Group = "Gemini", DisplayName = "5시간 한도", UsedPercent = 20 }],
+                DateTimeOffset.UtcNow);
+        });
+        var settings = new AppSettings { ShowAntigravity = true };
+        await using var monitor = new UsageMonitor([collector], () => settings, persist: false);
+
+        // 첫 조회가 진행 중일 때 수동 새로고침·활동 신호가 와도 동시 실행하지 않는다.
+        Assert.True(monitor.RefreshAll(manual: false));
+        await UntilAsync(() => Volatile.Read(ref calls) == 1);
+        Assert.False(monitor.RefreshAll(manual: false));
+        collector.EmitChange();
+        gate.SetResult();
+        await UntilAsync(() => monitor.Get(ProviderId.Antigravity).HasData);
+
+        // 직후 활동 신호가 와도 최소 간격(30초) 안에서는 즉시 CLI를 다시 띄우지 않는다.
+        collector.EmitChange();
+        await Task.Delay(2000);
+        Assert.Equal(1, Volatile.Read(ref calls));
+        Assert.Equal(1, Volatile.Read(ref maxConcurrent));
+    }
+
+    sealed class FakeAntigravityCollector(Func<CancellationToken, Task<CollectResult>> collect) : IUsageCollector
+    {
+        public ProviderId Provider => ProviderId.Antigravity;
+        public bool SupportsPolling => true;
+        public event EventHandler? DataMayHaveChanged;
+        public Task<CollectResult> CollectAsync(CancellationToken ct) => collect(ct);
+        public void EmitChange() => DataMayHaveChanged?.Invoke(this, EventArgs.Empty);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     [Theory]
     [InlineData(CollectErrorKind.AuthRequired, false)]
     [InlineData(CollectErrorKind.RateLimited, true)]

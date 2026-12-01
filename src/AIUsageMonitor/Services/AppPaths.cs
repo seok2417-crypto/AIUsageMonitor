@@ -68,5 +68,21 @@ public static class AppPaths
 
     public static string ClaudeCredentials => Path.Combine(ClaudeConfigDir, ".credentials.json");
 
+    /// <summary>
+    /// Antigravity 데이터 폴더. CLI(agy)는 %USERPROFILE%\.gemini\antigravity-cli, IDE는 %USERPROFILE%\.gemini\antigravity를 쓴다.
+    /// 둘 다 대화별로 brain\&lt;대화 ID&gt;, conversations\&lt;대화 ID&gt;.* 를 둔다.
+    /// </summary>
+    public static string[] AntigravityHomes
+    {
+        get
+        {
+            var gemini = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini");
+            return [Path.Combine(gemini, "antigravity-cli"), Path.Combine(gemini, "antigravity")];
+        }
+    }
+
+    /// <summary>토큰 통계가 읽는 Antigravity 대화 기록 폴더(brain). 대화 본문은 저장하지 않고 토큰 수만 집계한다.</summary>
+    public static string[] AntigravityBrainDirs => Array.ConvertAll(AntigravityHomes, home => Path.Combine(home, "brain"));
+
     public static string ExePath => Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "AIUsageMonitor.exe");
 }

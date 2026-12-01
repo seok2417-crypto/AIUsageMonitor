@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -14,13 +15,47 @@ public sealed class AntigravityCollector : IUsageCollector
 {
     static readonly Version MinimumVersion = new(1, 1, 11);
     const SourceKind Source = SourceKind.AntigravityCli;
+    /// <summary>활동 신호를 내보내는 최소 간격. 대화 중 기록 파일은 초 단위로 바뀌므로 신호를 묶어 모니터의 지연 타이머가 계속 밀리지 않게 한다.</summary>
+    internal static readonly TimeSpan ActivitySignalGap = TimeSpan.FromSeconds(10);
+    static readonly TimeSpan RateLimitRetry = TimeSpan.FromMinutes(5);
+
+    readonly SemaphoreSlim _gate = new(1, 1);
+    readonly object _watchLock = new();
+    readonly List<FileSystemWatcher> _watchers = new();
+    readonly HashSet<string> _watchedDirs = new(StringComparer.OrdinalIgnoreCase);
+    readonly Func<DateTimeOffset> _now;
+    readonly IReadOnlyList<string> _activityDirs;
     (string path, DateTime stamp, bool supported)? _capability;
+    long _lastSignalTicks;
+    volatile bool _disposed;
+
+    public AntigravityCollector() : this(null, null) { }
+
+    internal AntigravityCollector(IReadOnlyList<string>? activityDirs, Func<DateTimeOffset>? now)
+    {
+        _now = now ?? (() => DateTimeOffset.UtcNow);
+        _activityDirs = activityDirs ?? Array.ConvertAll(AppPaths.AntigravityHomes, home => Path.Combine(home, "conversations"));
+    }
 
     public ProviderId Provider => ProviderId.Antigravity;
     public bool SupportsPolling => true;
-    public event EventHandler? DataMayHaveChanged { add { } remove { } }
+
+    /// <summary>
+    /// Antigravity(CLI·IDE)에서 대화가 진행되면(conversations 폴더의 대화 파일 변경) 발생한다. 한도 사용량은 대화할 때만
+    /// 바뀌므로 이 신호로 다음 확인을 앞당긴다. 조회 명령(agy --print /usage)은 대화 파일을 만들거나 바꾸지 않는다.
+    /// </summary>
+    public event EventHandler? DataMayHaveChanged;
 
     public async Task<CollectResult> CollectAsync(CancellationToken ct)
+    {
+        EnsureActivityWatchers();
+        // 모니터가 이미 한 번에 하나만 실행하지만, 시간 초과 직후 재시도 등으로 agy가 겹쳐 뜨지 않도록 수집기에서도 막는다.
+        await _gate.WaitAsync(ct);
+        try { return await CollectCoreAsync(ct); }
+        finally { _gate.Release(); }
+    }
+
+    async Task<CollectResult> CollectCoreAsync(CancellationToken ct)
     {
         var exe = FindExecutable();
         if (exe == null)
@@ -40,17 +75,7 @@ public sealed class AntigravityCollector : IUsageCollector
 
             // Older versions can pass an unsupported slash command to the model as a prompt.
             var result = await RunAsync(exe, ct, "--print", "/usage", "--output-format", "json");
-            var diagnostics = result.error + "\n" + result.output;
-            if (result.code == 0)
-            {
-                var parsed = AntigravityQuotaParser.Parse(result.output, DateTimeOffset.UtcNow);
-                if (parsed.Error != CollectErrorKind.FormatChanged) return parsed;
-            }
-            if (Regex.IsMatch(diagnostics, @"authentication required|not (?:authenticated|logged in)|sign[ -]in (?:required|to continue)|login required|log in to continue|please (?:log|sign) in", RegexOptions.IgnoreCase))
-                return CollectResult.Fail(CollectErrorKind.AuthRequired, "터미널에서 agy를 실행해 Antigravity에 로그인해 주세요.", Source);
-            return result.code == 0
-                ? CollectResult.Fail(CollectErrorKind.FormatChanged, "Antigravity CLI의 사용량 응답을 읽을 수 없습니다.", Source)
-                : CollectResult.Fail(CollectErrorKind.Other, "Antigravity CLI에서 사용량을 확인하지 못했습니다.", Source);
+            return Interpret(result.code, result.output, result.error, DateTimeOffset.UtcNow);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
         {
@@ -58,11 +83,84 @@ public sealed class AntigravityCollector : IUsageCollector
         }
     }
 
+    internal static CollectResult Interpret(int code, string output, string error, DateTimeOffset now)
+    {
+        var diagnostics = error + "\n" + output;
+        if (code == 0)
+        {
+            var parsed = AntigravityQuotaParser.Parse(output, now);
+            if (parsed.Error != CollectErrorKind.FormatChanged) return parsed;
+        }
+        if (Regex.IsMatch(diagnostics, @"authentication required|not (?:authenticated|logged in)|sign[ -]in (?:required|to continue)|login required|log in to continue|please (?:log|sign) in", RegexOptions.IgnoreCase))
+            return CollectResult.Fail(CollectErrorKind.AuthRequired, "터미널에서 agy를 실행해 Antigravity에 로그인해 주세요.", Source);
+        // 서버가 조회를 제한하면 짧은 주기로 다시 두드리지 않는다.
+        if (Regex.IsMatch(diagnostics, @"\b429\b|too many requests|rate[ -]?limit(?:ed)?|resource[ _]exhausted", RegexOptions.IgnoreCase))
+            return CollectResult.Fail(CollectErrorKind.RateLimited, "Antigravity 조회가 잠시 제한되어 나중에 다시 확인합니다.", Source, retryAfter: RateLimitRetry);
+        return code == 0
+            ? CollectResult.Fail(CollectErrorKind.FormatChanged, "Antigravity CLI의 사용량 응답을 읽을 수 없습니다.", Source)
+            : CollectResult.Fail(CollectErrorKind.Other, "Antigravity CLI에서 사용량을 확인하지 못했습니다.", Source);
+    }
+
     internal static bool SupportsUsage(string output)
     {
         var match = Regex.Match(output, @"(?im)^\s*(?:Antigravity(?: CLI)?(?: version)?[ \t]+|agy(?: version)?[ \t]+)?v?(\d+\.\d+\.\d+)(-[\w.-]+)?(?:\+[\w.-]+)?\s*$");
         return match.Success && Version.TryParse(match.Groups[1].Value, out var version) &&
             (version > MinimumVersion || (version == MinimumVersion && !match.Groups[2].Success));
+    }
+
+    /// <summary>
+    /// 대화 파일 변경 감시. 폴더가 아직 없으면(설치 전) 다음 조회 때 다시 시도한다. 하위 폴더는 보지 않는다.
+    /// </summary>
+    internal void EnsureActivityWatchers()
+    {
+        lock (_watchLock)
+        {
+            if (_disposed) return;
+            foreach (var dir in _activityDirs)
+            {
+                if (_watchedDirs.Contains(dir) || !Directory.Exists(dir)) continue;
+                try
+                {
+                    var watcher = new FileSystemWatcher(dir)
+                    {
+                        IncludeSubdirectories = false,
+                        NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                    };
+                    watcher.Changed += OnActivity;
+                    watcher.Created += OnActivity;
+                    watcher.Renamed += OnActivity;
+                    watcher.EnableRaisingEvents = true;
+                    _watchers.Add(watcher);
+                    _watchedDirs.Add(dir);
+                }
+                catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
+                {
+                    Log.Warn($"Antigravity 대화 폴더 감시 실패: {ex.GetType().Name}");
+                }
+            }
+        }
+    }
+
+    void OnActivity(object sender, FileSystemEventArgs e)
+    {
+        if (IsConversationFile(e.Name)) SignalActivity();
+    }
+
+    /// <summary>대화 기록 파일(CLI의 SQLite .db/.db-wal, IDE의 .pb)인지 확인한다. 읽기 시 갱신되는 .db-shm 등은 무시한다.</summary>
+    internal static bool IsConversationFile(string? name) =>
+        name != null && (name.EndsWith(".db", StringComparison.OrdinalIgnoreCase) ||
+                         name.EndsWith(".db-wal", StringComparison.OrdinalIgnoreCase) ||
+                         name.EndsWith(".pb", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>활동 신호를 <see cref="ActivitySignalGap"/>에 한 번만 내보낸다. 실제로 내보냈으면 true.</summary>
+    internal bool SignalActivity()
+    {
+        if (_disposed) return false;
+        var now = _now().UtcTicks;
+        var last = Interlocked.Read(ref _lastSignalTicks);
+        if (now - last < ActivitySignalGap.Ticks || Interlocked.CompareExchange(ref _lastSignalTicks, now, last) != last) return false;
+        DataMayHaveChanged?.Invoke(this, EventArgs.Empty);
+        return true;
     }
 
     static string? FindExecutable()
@@ -107,5 +205,18 @@ public sealed class AntigravityCollector : IUsageCollector
         }
     }
 
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    public ValueTask DisposeAsync()
+    {
+        lock (_watchLock)
+        {
+            _disposed = true;
+            foreach (var watcher in _watchers)
+            {
+                watcher.EnableRaisingEvents = false;
+                watcher.Dispose();
+            }
+            _watchers.Clear();
+        }
+        return ValueTask.CompletedTask;
+    }
 }
