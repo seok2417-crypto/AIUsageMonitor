@@ -17,6 +17,8 @@ public sealed class AntigravityCollector : IUsageCollector
     const SourceKind Source = SourceKind.AntigravityCli;
     /// <summary>활동 신호를 내보내는 최소 간격. 대화 중 기록 파일은 초 단위로 바뀌므로 신호를 묶어 모니터의 지연 타이머가 계속 밀리지 않게 한다.</summary>
     internal static readonly TimeSpan ActivitySignalGap = TimeSpan.FromSeconds(10);
+    /// <summary>자기 조회가 끝난 뒤 지연 도착하는 파일 변경 이벤트를 무시하는 유예 시간.</summary>
+    internal static readonly TimeSpan SelfActivityGrace = TimeSpan.FromSeconds(5);
     static readonly TimeSpan RateLimitRetry = TimeSpan.FromMinutes(5);
 
     readonly SemaphoreSlim _gate = new(1, 1);
@@ -25,16 +27,21 @@ public sealed class AntigravityCollector : IUsageCollector
     readonly HashSet<string> _watchedDirs = new(StringComparer.OrdinalIgnoreCase);
     readonly Func<DateTimeOffset> _now;
     readonly IReadOnlyList<string> _activityDirs;
+    readonly Func<CancellationToken, Task<CollectResult>>? _collectOverride;
     (string path, DateTime stamp, bool supported)? _capability;
+    int _collecting;
+    long _suppressActivityUntilTicks;
     long _lastSignalTicks;
     volatile bool _disposed;
 
     public AntigravityCollector() : this(null, null) { }
 
-    internal AntigravityCollector(IReadOnlyList<string>? activityDirs, Func<DateTimeOffset>? now)
+    internal AntigravityCollector(IReadOnlyList<string>? activityDirs, Func<DateTimeOffset>? now,
+        Func<CancellationToken, Task<CollectResult>>? collectOverride = null)
     {
         _now = now ?? (() => DateTimeOffset.UtcNow);
         _activityDirs = activityDirs ?? Array.ConvertAll(AppPaths.AntigravityHomes, home => Path.Combine(home, "conversations"));
+        _collectOverride = collectOverride;
     }
 
     public ProviderId Provider => ProviderId.Antigravity;
@@ -42,7 +49,8 @@ public sealed class AntigravityCollector : IUsageCollector
 
     /// <summary>
     /// Antigravity(CLI·IDE)에서 대화가 진행되면(conversations 폴더의 대화 파일 변경) 발생한다. 한도 사용량은 대화할 때만
-    /// 바뀌므로 이 신호로 다음 확인을 앞당긴다. 조회 명령(agy --print /usage)은 대화 파일을 만들거나 바꾸지 않는다.
+    /// 바뀌므로 이 신호로 다음 확인을 앞당긴다. 자기 조회(<c>agy --print /usage</c>)도 대화 파일을 건드릴 수 있어
+    /// 조회 진행 중과 종료 후 <see cref="SelfActivityGrace"/> 동안 들어온 파일 이벤트는 무시한다.
     /// </summary>
     public event EventHandler? DataMayHaveChanged;
 
@@ -51,8 +59,15 @@ public sealed class AntigravityCollector : IUsageCollector
         EnsureActivityWatchers();
         // 모니터가 이미 한 번에 하나만 실행하지만, 시간 초과 직후 재시도 등으로 agy가 겹쳐 뜨지 않도록 수집기에서도 막는다.
         await _gate.WaitAsync(ct);
-        try { return await CollectCoreAsync(ct); }
-        finally { _gate.Release(); }
+        Interlocked.Exchange(ref _collecting, 1);
+        try { return await (_collectOverride != null ? _collectOverride(ct) : CollectCoreAsync(ct)); }
+        finally
+        {
+            // 조회 종료 직후 지연 도착하는 FSW 이벤트도 무시하도록 유예 시각을 먼저 기록한 뒤 진행 플래그를 내린다.
+            Interlocked.Exchange(ref _suppressActivityUntilTicks, _now().UtcTicks + SelfActivityGrace.Ticks);
+            Interlocked.Exchange(ref _collecting, 0);
+            _gate.Release();
+        }
     }
 
     async Task<CollectResult> CollectCoreAsync(CancellationToken ct)
@@ -75,7 +90,7 @@ public sealed class AntigravityCollector : IUsageCollector
 
             // Older versions can pass an unsupported slash command to the model as a prompt.
             var result = await RunAsync(exe, ct, "--print", "/usage", "--output-format", "json");
-            return Interpret(result.code, result.output, result.error, DateTimeOffset.UtcNow);
+            return Interpret(result.code, result.output, result.error, _now());
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
         {
@@ -152,11 +167,16 @@ public sealed class AntigravityCollector : IUsageCollector
                          name.EndsWith(".db-wal", StringComparison.OrdinalIgnoreCase) ||
                          name.EndsWith(".pb", StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>활동 신호를 <see cref="ActivitySignalGap"/>에 한 번만 내보낸다. 실제로 내보냈으면 true.</summary>
+    /// <summary>
+    /// 활동 신호를 <see cref="ActivitySignalGap"/>에 한 번만 내보낸다. 자기 조회 중이거나 종료 유예
+    /// (<see cref="SelfActivityGrace"/>) 안이면 무시한다. 실제로 내보냈으면 true.
+    /// </summary>
     internal bool SignalActivity()
     {
         if (_disposed) return false;
         var now = _now().UtcTicks;
+        if (Volatile.Read(ref _collecting) != 0 || now < Interlocked.Read(ref _suppressActivityUntilTicks))
+            return false;
         var last = Interlocked.Read(ref _lastSignalTicks);
         if (now - last < ActivitySignalGap.Ticks || Interlocked.CompareExchange(ref _lastSignalTicks, now, last) != last) return false;
         DataMayHaveChanged?.Invoke(this, EventArgs.Empty);

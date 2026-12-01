@@ -133,6 +133,47 @@ public sealed class ProviderUpdateTests
         Assert.Equal(2, signals);
     }
 
+    [Fact]
+    public async Task Antigravity_ignores_activity_during_self_collection_and_grace_period()
+    {
+        var now = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero);
+        var signals = 0;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var collector = new AntigravityCollector([], () => now, async ct =>
+        {
+            entered.SetResult();
+            await release.Task.WaitAsync(ct);
+            return CollectResult.Ok(SourceKind.AntigravityCli, null,
+                [new UsageWindow { Id = "gemini-5h", Group = "Gemini", DisplayName = "5시간 한도", UsedPercent = 10 }], now);
+        });
+        collector.DataMayHaveChanged += (_, _) => signals++;
+
+        // 자기 조회 진행 중에는 파일 이벤트가 와도 신호를 보내지 않는다.
+        var collectTask = collector.CollectAsync(CancellationToken.None);
+        await entered.Task;
+        Assert.False(collector.SignalActivity());
+        now = now.AddSeconds(20);
+        Assert.False(collector.SignalActivity());
+        Assert.Equal(0, signals);
+
+        // 조회 종료 직후 유예 시간(SelfActivityGrace) 안에서도 신호를 무시한다.
+        release.SetResult();
+        var result = await collectTask;
+        Assert.True(result.Success);
+        Assert.False(collector.SignalActivity());
+        now = now.Add(AntigravityCollector.SelfActivityGrace - TimeSpan.FromMilliseconds(1));
+        Assert.False(collector.SignalActivity());
+        Assert.Equal(0, signals);
+
+        // 유예 시간이 지난 뒤 들어온 이벤트는 정상적으로 신호를 보낸다.
+        now = now.AddMilliseconds(1);
+        Assert.True(collector.SignalActivity());
+        Assert.Equal(1, signals);
+
+        await collector.DisposeAsync();
+    }
+
     [Theory]
     [InlineData(1, "", "Error: 429 Too Many Requests", CollectErrorKind.RateLimited)]
     [InlineData(1, "", "RESOURCE_EXHAUSTED: quota check rate limited", CollectErrorKind.RateLimited)]
