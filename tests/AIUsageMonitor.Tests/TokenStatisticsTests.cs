@@ -12,7 +12,11 @@ public sealed class TokenStatisticsTests : IDisposable
     string IndexPath => Path.Combine(_root, "index.json");
     string Codex => Path.Combine(_root, "codex");
     string Claude => Path.Combine(_root, "claude");
-    TokenLogIndex Open(TimeZoneInfo? zone = null) => new(IndexPath, Codex, Claude, zone ?? TimeZoneInfo.Utc);
+    string AntigravityCliBrain => Path.Combine(_root, "antigravity-cli", "brain");
+    string AntigravityIdeBrain => Path.Combine(_root, "antigravity", "brain");
+    TokenLogIndex Open(TimeZoneInfo? zone = null, bool withAntigravity = false) =>
+        new(IndexPath, Codex, Claude, zone ?? TimeZoneInfo.Utc,
+            withAntigravity ? [AntigravityCliBrain, AntigravityIdeBrain] : null);
 
     [Fact]
     public void CodexUsesDistinctSnapshotsAndNonOverlappingBuckets()
@@ -139,6 +143,130 @@ public sealed class TokenStatisticsTests : IDisposable
         Assert.Equal(2, data.InPeriod(TokenPeriod.Month, monday).Count());
         Assert.Equal(3, data.InPeriod(TokenPeriod.All, monday).Count());
     }
+
+    [Fact]
+    public void AntigravitySeparatesModelFamiliesAndDoesNotMixWithCodexOrClaude()
+    {
+        var codexPath = Create(Codex, "sessions", "rollout-session.jsonl");
+        File.WriteAllLines(codexPath, [Context("gpt-5.4"), Count(100, 20, 0, 10)]);
+        var claudePath = Create(Claude, "projects/demo", "session.jsonl");
+        File.WriteAllLines(claudePath, [ClaudeEntry("msg1", "req1", 15)]);
+
+        var agPath = Create(AntigravityCliBrain, "conv-a/.system_generated/logs", "transcript.jsonl");
+        File.WriteAllLines(agPath, [
+            AntigravityUser(0, "mentions \"input_tokens\": 999999 in private-conversation-body"),
+            AntigravityStep(1, "gemini-4-neon-high", 1000, 5000, 200),
+            AntigravityStep(2, "claude-opus-5-5-high", 300, 1200, 80, cacheWrite: 50),
+            AntigravityStep(3, "gpt-5.4", 400, 800, 90),
+            AntigravityStep(4, "o3-mini", 100, 200, 30),
+            AntigravityStep(5, "custom-model", 50, 0, 10),
+            JsonSerializer.Serialize(new { step_index = 6, source = "MODEL", type = "GENERIC", created_at = "2026-11-23T01:05:00Z", content = "tool-result" })
+        ]);
+
+        var data = Open(withAntigravity: true).Refresh();
+
+        // 기존 Codex / Claude Code 집계는 Antigravity와 섞이지 않고 그대로 유지된다.
+        Assert.Equal(new TokenCounts(80, 10, 20, 0), data.Days.Single(d => d.Provider == TokenProvider.Codex).Tokens);
+        Assert.Equal(new TokenCounts(5, 15, 40, 30), data.Days.Single(d => d.Provider == TokenProvider.ClaudeCode).Tokens);
+
+        // Antigravity 내부 모델은 계열별 별도 출처로 집계된다.
+        Assert.Equal(new TokenCounts(1000, 200, 5000, 0), data.Days.Single(d => d.Provider == TokenProvider.AntigravityGemini).Tokens);
+        Assert.Equal(new TokenCounts(300, 80, 1200, 50), data.Days.Single(d => d.Provider == TokenProvider.AntigravityClaude).Tokens);
+        Assert.Equal(new TokenCounts(500, 120, 1000, 0),
+            data.Days.Where(d => d.Provider == TokenProvider.AntigravityGpt).Aggregate(default(TokenCounts), (s, d) => s + d.Tokens));
+        Assert.Equal(new TokenCounts(50, 10, 0, 0), data.Days.Single(d => d.Provider == TokenProvider.AntigravityOther).Tokens);
+
+        Assert.Equal(3, data.FileCount);
+        Assert.Equal(0, data.ReadFailures);
+        Assert.Equal(0, data.SkippedRecords);
+        Assert.DoesNotContain("private-conversation-body", File.ReadAllText(IndexPath));
+        Assert.DoesNotContain("conv-a", File.ReadAllText(IndexPath));
+
+        // 캐시 재로드 후에도 같은 수치를 유지한다.
+        var reloaded = Open(withAntigravity: true).Refresh();
+        Assert.Equal(data.Days.Sum(d => d.Tokens.Total), reloaded.Days.Sum(d => d.Tokens.Total));
+    }
+
+    [Fact]
+    public void AntigravityDeduplicatesSameStepIgnoresChunksAndResumesIncrementalAppend()
+    {
+        var cliLog = Create(AntigravityCliBrain, "conv-dup/.system_generated/logs", "transcript.jsonl");
+        var fullCopy = Create(AntigravityCliBrain, "conv-dup/.system_generated/logs", "transcript_full.jsonl");
+        var chunkCopy = Create(AntigravityCliBrain, "conv-dup/.system_generated/logs/chunks/transcript", "00000000.jsonl");
+        var scratchNoise = Create(AntigravityCliBrain, "conv-dup/scratch", "transcript.jsonl");
+        var ideDuplicate = Create(AntigravityIdeBrain, "conv-dup/.system_generated/logs", "transcript.jsonl");
+
+        var step1Small = AntigravityStep(1, "gemini-4-neon-medium", 100, 200, 10);
+        var step1Final = AntigravityStep(1, "gemini-4-neon-medium", 100, 200, 50);
+        File.WriteAllLines(cliLog, [step1Small, step1Final]);
+        File.WriteAllLines(fullCopy, [step1Final]);
+        File.WriteAllLines(chunkCopy, [step1Final]);
+        File.WriteAllLines(scratchNoise, [AntigravityStep(99, "gemini-4-neon-medium", 9999, 0, 0)]);
+        File.WriteAllLines(ideDuplicate, [step1Final]);
+
+        var index = Open(withAntigravity: true);
+        var first = index.Refresh();
+        Assert.Equal(1, first.FileCount);
+        Assert.Equal(new TokenCounts(100, 50, 200, 0), first.Days.Single().Tokens);
+
+        // 불완전한 줄을 먼저 추가했다가 완성해도 중복 집계하지 않는다.
+        var step2 = AntigravityStep(2, "gemini-4-neon-medium", 250, 350, 40);
+        File.AppendAllText(cliLog, step2[..30]);
+        Assert.Equal(350, index.Refresh().Days.Single().Tokens.Total);
+        File.AppendAllText(cliLog, step2[30..] + "\n");
+
+        var second = Open(withAntigravity: true).Refresh();
+        Assert.Equal(new TokenCounts(350, 90, 550, 0), second.Days.Single().Tokens);
+    }
+
+    [Fact]
+    public void AntigravityModelClassificationAndLabels()
+    {
+        var cases = new (string Model, TokenProvider Provider, string Label)[]
+        {
+            ("gemini-4-neon-high", TokenProvider.AntigravityGemini, "Antigravity · Gemini"),
+            ("claude-opus-5-5-high", TokenProvider.AntigravityClaude, "Antigravity · Claude"),
+            ("gpt-5.4", TokenProvider.AntigravityGpt, "Antigravity · GPT"),
+            ("openai-o4", TokenProvider.AntigravityGpt, "Antigravity · GPT"),
+            ("o3-mini", TokenProvider.AntigravityGpt, "Antigravity · GPT"),
+            ("unknown-model", TokenProvider.AntigravityOther, "Antigravity · 기타"),
+            ("", TokenProvider.AntigravityOther, "Antigravity · 기타"),
+        };
+        foreach (var (model, expectedProvider, expectedLabel) in cases)
+        {
+            var provider = TokenProviders.ForAntigravityModel(model);
+            Assert.Equal(expectedProvider, provider);
+            Assert.Equal(expectedLabel, TokenProviders.Label(provider));
+        }
+    }
+
+    static string AntigravityStep(int stepIndex, string model, int input, int cacheRead, int output,
+        int cacheWrite = 0, string date = "2026-11-23T01:00:00Z") =>
+        JsonSerializer.Serialize(new
+        {
+            step_index = stepIndex,
+            source = "MODEL",
+            type = "PLANNER_RESPONSE",
+            status = "DONE",
+            created_at = date,
+            model,
+            input_tokens = input,
+            cache_read_tokens = cacheRead,
+            cache_write_tokens = cacheWrite,
+            output_tokens = output,
+            thinking = "private-conversation-body"
+        });
+
+    static string AntigravityUser(int stepIndex, string content, string date = "2026-11-23T01:00:00Z") =>
+        JsonSerializer.Serialize(new
+        {
+            step_index = stepIndex,
+            source = "USER_EXPLICIT",
+            type = "USER_INPUT",
+            status = "DONE",
+            created_at = date,
+            content
+        });
 
     static string Context(string model) => JsonSerializer.Serialize(new { type = "turn_context", payload = new { model } });
 

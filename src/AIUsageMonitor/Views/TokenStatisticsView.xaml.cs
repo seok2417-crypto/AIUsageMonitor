@@ -48,7 +48,7 @@ public partial class TokenStatisticsView : UserControl
             if (string.IsNullOrWhiteSpace(codexHome))
                 codexHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
             _index = new TokenLogIndex(Path.Combine(AppPaths.DataDir, "token-usage-index.json"),
-                codexHome, AppPaths.ClaudeConfigDir, TimeZoneInfo.Local);
+                codexHome, AppPaths.ClaudeConfigDir, TimeZoneInfo.Local, AppPaths.AntigravityBrainDirs);
         }
     }
 
@@ -111,11 +111,22 @@ public partial class TokenStatisticsView : UserControl
         var rows = data.InPeriod(_period, DateOnly.FromDateTime(DateTime.Now)).ToArray();
         var codex = rows.Where(row => row.Provider == TokenProvider.Codex).Sum(row => row.Tokens.Total);
         var claude = rows.Where(row => row.Provider == TokenProvider.ClaudeCode).Sum(row => row.Tokens.Total);
+        var antigravity = rows.Where(row => TokenProviders.IsAntigravity(row.Provider)).Sum(row => row.Tokens.Total);
         var counts = rows.Aggregate(default(TokenCounts), (sum, row) => sum + row.Tokens);
         SetNumber(TotalNumber, counts.Total);
         SetNumber(CodexNumber, codex);
         SetNumber(ClaudeNumber, claude);
-        SourceInfo.Text = _simulation ? "가상 토큰 데이터" : "이 PC에 남은 Codex 및 Claude Code 기록";
+        SetNumber(AntigravityNumber, antigravity);
+        // Antigravity 안의 모델 계열(Gemini·Claude·GPT)을 Claude Code·Codex와 별도로 보여 준다.
+        var families = TokenProviders.Displayed.Where(TokenProviders.IsAntigravity)
+            .Select(provider => (provider, Tokens: rows.Where(row => row.Provider == provider).Sum(row => row.Tokens.Total)))
+            .Where(family => family.Tokens > 0 || family.provider != TokenProvider.AntigravityOther)
+            .ToArray();
+        AntigravityBreakdown.Text = antigravity == 0 ? "기록 없음"
+            : string.Join(" · ", families.Where(family => family.Tokens > 0)
+                .Select(family => $"{TokenProviders.Label(family.provider)["Antigravity · ".Length..]} {Compact(family.Tokens)}"));
+        AntigravityBreakdown.ToolTip = string.Join("\n", families.Select(family => $"{TokenProviders.Label(family.provider)}: {family.Tokens:N0} 토큰"));
+        SourceInfo.Text = _simulation ? "가상 토큰 데이터" : "이 PC에 남은 Codex, Claude Code, Antigravity 기록";
 
         var hasData = counts.Total > 0;
         Breakdowns.Visibility = hasData ? Visibility.Visible : Visibility.Collapsed;
@@ -143,7 +154,7 @@ public partial class TokenStatisticsView : UserControl
             .ThenBy(row => row.Key.Model, StringComparer.OrdinalIgnoreCase)
             .Select(row =>
             {
-                var provider = row.Key.Provider == TokenProvider.Codex ? "Codex" : "Claude Code";
+                var provider = TokenProviders.Label(row.Key.Provider);
                 var label = string.IsNullOrEmpty(row.Key.Model) ? "모델 미확인" : row.Key.Model;
                 var share = Percent(row.Count, counts.Total);
                 return new ModelRow($"{label} · {provider}", $"{Compact(row.Count)} · {share:0.#}%", $"{row.Count:N0} 토큰", share);
@@ -174,8 +185,10 @@ public partial class TokenStatisticsView : UserControl
             new(today, TokenProvider.Codex, "gpt-6.2-sol", new(37_100_000, 19_000_000, 178_000_000, 2_000_000)),
             new(today, TokenProvider.Codex, "gpt-6.2-astra", new(19_000_000, 8_000_000, 114_000_000, 1_000_000)),
             new(today, TokenProvider.ClaudeCode, "claude-opus", new(7_300_000, 12_800_000, 88_700_000, 3_200_000)),
-            new(today.AddDays(-1), TokenProvider.ClaudeCode, "claude-sonnet", new(3_000_000, 1_600_000, 51_000_000, 1_700_000))
-        ], 12, 0, 0);
+            new(today.AddDays(-1), TokenProvider.ClaudeCode, "claude-sonnet", new(3_000_000, 1_600_000, 51_000_000, 1_700_000)),
+            new(today, TokenProvider.AntigravityGemini, "gemini-pro-high", new(4_100_000, 900_000, 61_000_000, 0)),
+            new(today, TokenProvider.AntigravityClaude, "claude-opus-high", new(600_000, 300_000, 9_400_000, 0))
+        ], 14, 0, 0);
     }
 
     sealed record CompositionRow(string Label, string Exact, Brush Color);

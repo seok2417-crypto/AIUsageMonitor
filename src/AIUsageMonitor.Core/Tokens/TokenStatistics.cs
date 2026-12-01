@@ -1,7 +1,49 @@
 namespace AIUsageMonitor.Core.Tokens;
 
-internal enum TokenProvider { Codex, ClaudeCode }
+/// <summary>
+/// 집계 출처. 값은 색인 캐시에 숫자로 저장되므로 기존 값의 순서를 바꾸지 않는다.
+/// <see cref="Antigravity"/>는 여러 모델이 섞인 Antigravity 대화 기록 파일의 종류이며,
+/// 집계 결과(<see cref="TokenDay"/>)에서는 모델 계열에 따라 AntigravityGemini/Claude/Gpt/Other로 나뉜다.
+/// </summary>
+internal enum TokenProvider { Codex, ClaudeCode, Antigravity, AntigravityGemini, AntigravityClaude, AntigravityGpt, AntigravityOther }
 internal enum TokenPeriod { Today, Week, Month, All }
+
+internal static class TokenProviders
+{
+    /// <summary>집계 화면에 표시하는 출처 순서.</summary>
+    public static readonly TokenProvider[] Displayed =
+    [
+        TokenProvider.Codex, TokenProvider.ClaudeCode, TokenProvider.AntigravityGemini,
+        TokenProvider.AntigravityClaude, TokenProvider.AntigravityGpt, TokenProvider.AntigravityOther
+    ];
+
+    public static bool IsAntigravity(TokenProvider provider) => provider is TokenProvider.Antigravity or
+        TokenProvider.AntigravityGemini or TokenProvider.AntigravityClaude or TokenProvider.AntigravityGpt or TokenProvider.AntigravityOther;
+
+    /// <summary>Antigravity 안에서 사용한 모델을 계열별 출처로 나눈다. 기존 Claude Code·Codex 집계와 섞지 않는다.</summary>
+    public static TokenProvider ForAntigravityModel(string? model)
+    {
+        var name = model?.Trim() ?? "";
+        if (name.StartsWith("gemini", StringComparison.OrdinalIgnoreCase)) return TokenProvider.AntigravityGemini;
+        if (name.StartsWith("claude", StringComparison.OrdinalIgnoreCase)) return TokenProvider.AntigravityClaude;
+        if (name.StartsWith("gpt", StringComparison.OrdinalIgnoreCase) || name.StartsWith("openai", StringComparison.OrdinalIgnoreCase) ||
+            (name.Length > 1 && name[0] is 'o' or 'O' && char.IsDigit(name[1])))
+            return TokenProvider.AntigravityGpt;
+        return TokenProvider.AntigravityOther;
+    }
+
+    public static string Label(TokenProvider provider) => provider switch
+    {
+        TokenProvider.Codex => "Codex",
+        TokenProvider.ClaudeCode => "Claude Code",
+        TokenProvider.AntigravityGemini => "Antigravity · Gemini",
+        TokenProvider.AntigravityClaude => "Antigravity · Claude",
+        TokenProvider.AntigravityGpt => "Antigravity · GPT",
+        TokenProvider.AntigravityOther => "Antigravity · 기타",
+        TokenProvider.Antigravity => "Antigravity",
+        _ => provider.ToString()
+    };
+}
 
 internal readonly record struct TokenCounts(long Input, long Output, long CacheRead, long CacheWrite)
 {
