@@ -12,6 +12,11 @@
   <SolidColorBrush x:Key="TextPrimary" Color="#ECEEF1" />
   <SolidColorBrush x:Key="TextSecondary" Color="#AEB5BF" />
   <SolidColorBrush x:Key="TextTertiary" Color="#8D95A0" />
+  <LinearGradientBrush x:Key="BrandAiGradient" StartPoint="0,0.5" EndPoint="1,0.5">
+    <GradientStop Color="#4CE0A2" Offset="0" />
+    <GradientStop Color="#A89EFF" Offset="1" />
+  </LinearGradientBrush>
+  <SolidColorBrush x:Key="BrandTitleMuted" Color="#A3ACB8" />
   <SolidColorBrush x:Key="Track" Color="#353A41" />
   <SolidColorBrush x:Key="CodexAccent" Color="#3CC48A" />
   <SolidColorBrush x:Key="CodexStrong" Color="#66DBA7" />

@@ -22,7 +22,7 @@
           <ColumnDefinition Width="Auto" />
         </Grid.ColumnDefinitions>
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-          <TextBlock Text="AIUsageMonitor" Style="{StaticResource Text}" FontFamily="{StaticResource DisplayFont}" FontSize="17" FontWeight="Bold" VerticalAlignment="Center" />
+          <TextBlock Style="{StaticResource Text}" FontFamily="{StaticResource DisplayFont}" FontSize="17" FontWeight="Bold" VerticalAlignment="Center"><Run Text="AI" Foreground="{DynamicResource BrandAiGradient}" /><Run Text="Usage" Foreground="{DynamicResource TextPrimary}" /><Run Text="Monitor" Foreground="{DynamicResource BrandTitleMuted}" FontWeight="SemiBold" /></TextBlock>
           <Border x:Name="DevBadge" Visibility="Collapsed" Background="{DynamicResource DevBg}" CornerRadius="999" Padding="8,2" Margin="8,0,0,0" VerticalAlignment="Center">
             <TextBlock Text="개발용 시뮬레이션" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource DevFg}" />
           </Border>
