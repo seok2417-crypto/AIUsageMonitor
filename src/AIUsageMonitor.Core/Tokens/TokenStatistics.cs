@@ -32,6 +32,23 @@ internal static class TokenProviders
         return TokenProvider.AntigravityOther;
     }
 
+    static readonly string[] EffortSuffixes = ["-minimal", "-low", "-medium", "-high", "-xhigh", "-max"];
+
+    /// <summary>
+    /// Antigravity 기록의 모델 id에서 추론 강도 접미사를 뗀다(예: gemini-4-neon-high → gemini-4-neon).
+    /// Claude Code·Codex 기록처럼 모델 단위로 합쳐 보이게 하기 위함이다.
+    /// </summary>
+    public static string AntigravityModelName(string? model)
+    {
+        var name = model?.Trim() ?? "";
+        foreach (var suffix in EffortSuffixes)
+        {
+            if (name.Length > suffix.Length && name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                return name[..^suffix.Length];
+        }
+        return name;
+    }
+
     public static string Label(TokenProvider provider) => provider switch
     {
         TokenProvider.Codex => "Codex",

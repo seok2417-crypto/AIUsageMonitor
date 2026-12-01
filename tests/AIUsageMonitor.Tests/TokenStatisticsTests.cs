@@ -240,6 +240,19 @@ public sealed class TokenStatisticsTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("gemini-4-neon-high", "gemini-4-neon")]
+    [InlineData("gemini-4-neon-medium", "gemini-4-neon")]
+    [InlineData("gemini-4-hydrogen-xhigh", "gemini-4-hydrogen")]
+    [InlineData("claude-opus-5-5-high", "claude-opus-5-5")]
+    [InlineData("claude-sonnet-5-5-low", "claude-sonnet-5-5")]
+    [InlineData("gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-neon")]
+    [InlineData("gpt-5.4", "gpt-5.4")]
+    [InlineData("high", "high")]
+    [InlineData("", "")]
+    public void AntigravityModelNameDropsEffortSuffix(string model, string expected) =>
+        Assert.Equal(expected, TokenProviders.AntigravityModelName(model));
+
     static string AntigravityStep(int stepIndex, string model, int input, int cacheRead, int output,
         int cacheWrite = 0, string date = "2026-11-23T01:00:00Z") =>
         JsonSerializer.Serialize(new

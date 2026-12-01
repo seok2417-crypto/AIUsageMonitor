@@ -269,17 +269,17 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
 
         var antigravity = files.Where(file => file.Provider == TokenProvider.Antigravity).SelectMany(file => file.Entries);
         foreach (var entry in TokenLogParsers.DistinctAntigravity(antigravity))
-            Add(TokenProviders.ForAntigravityModel(entry.Model), entry);
+            Add(TokenProviders.ForAntigravityModel(entry.Model), entry, TokenProviders.AntigravityModelName(entry.Model));
 
         return new TokenStatisticsData(totals.Select(pair =>
             new TokenDay(pair.Key.Date, pair.Key.Provider, pair.Key.Model, pair.Value)).ToArray(),
             files.Count, readFailures, files.Sum(file => file.Skipped));
 
-        void Add(TokenProvider provider, TokenUsage usage)
+        void Add(TokenProvider provider, TokenUsage usage, string? model = null)
         {
             token.ThrowIfCancellationRequested();
             var day = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(usage.Time, timeZone).DateTime);
-            var key = (day, provider, usage.Model);
+            var key = (day, provider, model ?? usage.Model);
             totals[key] = totals.GetValueOrDefault(key) + usage.Tokens;
         }
     }
