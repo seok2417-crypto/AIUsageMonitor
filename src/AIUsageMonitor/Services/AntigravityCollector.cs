@@ -207,6 +207,11 @@ public sealed class AntigravityCollector : IUsageCollector
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
+        // agy는 실행될 때마다(15분 간격) 백그라운드 업데이트 확인 프로세스를 콘솔 없이 띄우고, 그 프로세스가 다시
+        // `agy --version`을 창 숨김 없이 실행한다. 그래서 Windows Terminal 창이 잠깐 번쩍인다. 조회용 실행에서는
+        // 업데이트 확인을 끈다. 업데이트는 사용자가 직접 agy를 쓸 때 그대로 이뤄진다.
+        // 값은 "true"여야 한다("1"은 무시됨, agy 1.5.21에서 확인).
+        start.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
         foreach (var arg in args) start.ArgumentList.Add(arg);
         using var proc = Process.Start(start) ?? throw new IOException("Antigravity CLI did not start.");
         proc.StandardInput.Close();
