@@ -78,7 +78,7 @@ public sealed class ProviderUpdateTests
             {"id":"gemini-5h","window":"5h","remaining_fraction":0.73},
             {"id":"disabled","window":"5h","remaining_fraction":null}]},
           {"name":"Claude and GPT models","buckets":[
-            {"id":"3p-5h","window":"5h","remaining_fraction":1.0},
+            {"id":"3p-5h","window":"5h","remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"},
             {"id":"3p-weekly","window":"weekly","remaining_fraction":0.0}]}]}}}
         """, now);
 
@@ -88,6 +88,8 @@ public sealed class ProviderUpdateTests
         Assert.Equal(new[] { "gemini-5h", "3p-5h", "gemini-weekly", "3p-weekly" }, result.Windows.Select(w => w.Id));
         Assert.Equal(27, result.Windows[0].UsedPercent);
         Assert.Equal("Claude·GPT", result.Windows[1].Group);
+        // 아직 시작되지 않은 5시간 창은 agy가 epoch 0을 보낸다. 1970년으로 표시하지 말고 시각 없음으로 둔다.
+        Assert.Null(result.Windows[1].ResetsAtUtc);
         Assert.Equal(DateTimeOffset.Parse("2026-11-30T18:54:47Z"), result.Windows[2].ResetsAtUtc);
         Assert.Equal(100, result.Windows[3].UsedPercent);
         Assert.Equal(CollectErrorKind.FormatChanged, AntigravityQuotaParser.Parse("""{"status":"SUCCESS","response":"text"}""", now).Error);

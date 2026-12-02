@@ -17,6 +17,7 @@ AIUsageMonitor에 포함된 런타임, 라이브러리 및 차용한 로직의 �
 
 - Codex(OpenAI)의 `codex app-server`를 사용자 PC에 설치된 그대로 실행해 공식 프로토콜로 통신합니다. Codex 자체는 이 프로그램에 포함되지 않습니다.
 - Claude Code(Anthropic)의 상태줄(statusLine) 기능으로 전달되는 데이터를 기록합니다. Claude Code 자체는 이 프로그램에 포함되지 않습니다.
+- Antigravity CLI(Google)의 `agy --print /usage`를 사용자 PC에 설치된 그대로 실행해 사용량을 조회합니다. Antigravity CLI 자체는 이 프로그램에 포함되지 않습니다.
 
 ## ccusage / ZstdSharp.Port
 

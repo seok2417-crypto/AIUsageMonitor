@@ -41,7 +41,9 @@ internal static class JsonHelpers
         {
             var s = v.GetString();
             if (DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dt))
-                return dt.ToUniversalTime();
+                // "1970-01-01T00:00:00Z"는 값이 없다는 뜻이다(예: agy는 아직 시작되지 않은 5시간 창에 이 값을 보낸다).
+                // 숫자 epoch에서 0 이하를 버리는 것과 같은 규칙이다.
+                return dt > DateTimeOffset.UnixEpoch ? dt.ToUniversalTime() : null;
             if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var n)) return FromEpoch(n);
             return null;
         }
