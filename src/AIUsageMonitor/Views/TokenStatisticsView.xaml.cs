@@ -48,7 +48,7 @@ public partial class TokenStatisticsView : UserControl
             if (string.IsNullOrWhiteSpace(codexHome))
                 codexHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
             _index = new TokenLogIndex(Path.Combine(AppPaths.DataDir, "token-usage-index.json"),
-                codexHome, AppPaths.ClaudeConfigDir, TimeZoneInfo.Local, AppPaths.AntigravityBrainDirs);
+                codexHome, AppPaths.ClaudeConfigDir, TimeZoneInfo.Local, AppPaths.AntigravityBrainDirs, AppPaths.OrcaAgySessions);
         }
     }
 

@@ -8,10 +8,11 @@ namespace AIUsageMonitor.Core.Tokens;
 /// <summary>Indexes only token metadata. All file access is synchronous and belongs on a worker thread.</summary>
 /// <param name="antigravityBrainRoots">
 /// Antigravity 대화 폴더 목록(예: %USERPROFILE%\.gemini\antigravity-cli\brain). 각 대화의
-/// &lt;대화 ID&gt;\.system_generated\logs\transcript.jsonl만 읽는다. null이면 Antigravity를 집계하지 않는다.
+/// &lt;대화 ID&gt;\.system_generated\logs\transcript.jsonl만 읽는다.
 /// </param>
+/// <param name="orcaSessionsRoot">Orca의 agy-sessions 폴더. 새 세션이 생길 수 있어 갱신할 때마다 확인한다.</param>
 internal sealed class TokenLogIndex(string cachePath, string codexHome, string claudeHome, TimeZoneInfo timeZone,
-    IReadOnlyList<string>? antigravityBrainRoots = null)
+    IReadOnlyList<string>? antigravityBrainRoots = null, string? orcaSessionsRoot = null)
 {
     const int Version = 3;
     const int BufferSize = 128 * 1024;
@@ -98,20 +99,29 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
 
         // Antigravity: 대화 폴더 바로 아래만 본다. 작업 폴더(scratch 등)는 재귀 탐색하지 않는다.
         var conversations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var root in antigravityBrainRoots ?? [])
+        var roots = antigravityBrainRoots ?? [];
+        var orcaBrains = Subdirectories(orcaSessionsRoot).Select(dir => Path.Combine(dir.FullName, "brain"));
+        foreach (var root in roots.Concat(orcaBrains))
         {
-            var brain = new DirectoryInfo(root);
-            if (!brain.Exists || brain.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
-            IEnumerable<DirectoryInfo> folders;
-            try { folders = brain.EnumerateDirectories("*", Shallow).ToArray(); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
-            foreach (var folder in folders)
+            foreach (var folder in Subdirectories(root))
             {
                 var transcript = new FileInfo(Path.Combine(folder.FullName, ".system_generated", "logs", "transcript.jsonl"));
                 if (transcript.Exists && !transcript.Attributes.HasFlag(FileAttributes.ReparsePoint) && conversations.Add(folder.Name))
                     yield return (transcript, TokenProvider.Antigravity);
             }
         }
+    }
+
+    static DirectoryInfo[] Subdirectories(string? root)
+    {
+        if (string.IsNullOrEmpty(root)) return [];
+        try
+        {
+            var directory = new DirectoryInfo(root);
+            if (!directory.Exists || directory.Attributes.HasFlag(FileAttributes.ReparsePoint)) return [];
+            return directory.EnumerateDirectories("*", Shallow).ToArray();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return []; }
     }
 
     static readonly EnumerationOptions Shallow = new()

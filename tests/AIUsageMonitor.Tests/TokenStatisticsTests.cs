@@ -145,6 +145,25 @@ public sealed class TokenStatisticsTests : IDisposable
     }
 
     [Fact]
+    public void OrcaSessionsDiscoveredOnRefreshWithoutCountingCliCopiesOrNestedWorkspaces()
+    {
+        var orca = Path.Combine(_root, "orca", "agy-sessions");
+        var index = new TokenLogIndex(IndexPath, Codex, Claude, TimeZoneInfo.Utc, [AntigravityCliBrain], orca);
+        void Write(string brain, string id) =>
+            File.WriteAllLines(Create(brain, $"{id}/.system_generated/logs", "transcript.jsonl"),
+                [AntigravityStep(1, "gemini-4-neon-high", 100, 200, 50)]);
+
+        Write(AntigravityCliBrain, "shared");
+        Assert.Equal(1, index.Refresh().FileCount);
+        Write(Path.Combine(orca, "one", "brain"), "shared");
+        Write(Path.Combine(orca, "one", "brain"), "a");
+        Write(Path.Combine(orca, "one", "scratch", "brain"), "ignored");
+        Assert.Equal(2, index.Refresh().FileCount);
+        Write(Path.Combine(orca, "two", "brain"), "b");
+        Assert.Equal(1050, index.Refresh().Days.Single().Tokens.Total);
+    }
+
+    [Fact]
     public void AntigravitySeparatesModelFamiliesAndDoesNotMixWithCodexOrClaude()
     {
         var codexPath = Create(Codex, "sessions", "rollout-session.jsonl");

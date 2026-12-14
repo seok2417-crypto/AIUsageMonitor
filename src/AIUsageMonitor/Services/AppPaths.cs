@@ -83,6 +83,7 @@ public static class AppPaths
 
     /// <summary>토큰 통계가 읽는 Antigravity 대화 기록 폴더(brain). 대화 본문은 저장하지 않고 토큰 수만 집계한다.</summary>
     public static string[] AntigravityBrainDirs => Array.ConvertAll(AntigravityHomes, home => Path.Combine(home, "brain"));
+    public static string OrcaAgySessions => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "orca", "agy-sessions");
 
     public static string ExePath => Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "AIUsageMonitor.exe");
 }
