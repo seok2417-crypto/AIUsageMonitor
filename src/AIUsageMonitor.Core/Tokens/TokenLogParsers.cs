@@ -37,21 +37,35 @@ internal static class TokenLogParsers
         if (!TryTime(row, "created_at", out var time) && !TryTime(row, "timestamp", out time))
             throw new JsonException("Missing usage timestamp.");
         var step = Field(row, "step_index");
-        string? key = step.ValueKind == JsonValueKind.Number && step.TryGetInt64(out var index)
-            ? Key($"antigravity\0{conversationId}\0{index}") : null;
+        var conversation = conversationId.ToUpperInvariant();
+        var key = step.ValueKind == JsonValueKind.Number && step.TryGetInt64(out var index)
+            ? Key($"antigravity\0{conversation}\0{index}")
+            : null;
         entries.Add(new TokenUsage(time, Text(row, "model") ?? "", counts, key));
 
         static bool Has(JsonElement obj, string name) => obj.TryGetProperty(name, out _);
     }
 
     /// <summary>같은 대화의 같은 단계가 여러 번(재기록·다른 기록 폴더) 남으면 가장 큰 값 하나만 센다.</summary>
-    public static IEnumerable<TokenUsage> DistinctAntigravity(IEnumerable<TokenUsage> entries)
+    public static IEnumerable<TokenUsage> DistinctAntigravity(IEnumerable<IEnumerable<TokenUsage>> copies)
     {
         var byStep = new Dictionary<string, TokenUsage>(StringComparer.Ordinal);
-        foreach (var entry in entries)
+        // 단계 번호가 없으면 같은 대화의 사본 사이에서만 동일 시각·모델·토큰 기록을 중복 제거한다.
+        var maxOccurrences = new Dictionary<TokenUsage, int>();
+        foreach (var entries in copies)
         {
-            if (entry.Key is { } key) KeepBest(byStep, key, entry);
-            else yield return entry;
+            var occurrences = new Dictionary<TokenUsage, int>();
+            foreach (var entry in entries)
+            {
+                if (entry.Key is { } key) KeepBest(byStep, key, entry);
+                else
+                {
+                    var count = occurrences[entry] = occurrences.GetValueOrDefault(entry) + 1;
+                    if (count <= maxOccurrences.GetValueOrDefault(entry)) continue;
+                    maxOccurrences[entry] = count;
+                    yield return entry;
+                }
+            }
         }
         foreach (var entry in byStep.Values) yield return entry;
     }
@@ -173,7 +187,7 @@ internal static class TokenLogParsers
         };
     }
 
-    internal sealed record CodexResponse(TokenUsage Usage, CodexCounts? ThreadTotal, bool Counted = false);
+    internal sealed record CodexResponse(TokenUsage Usage, CodexCounts? ThreadTotal, bool Counted = false, string? ExplicitModel = null);
 
     internal readonly record struct CodexCounts(long Input, long Read, long Write, long Output)
     {
@@ -217,8 +231,9 @@ internal static class TokenLogParsers
                 if (responseId is null || usage is null || !TryTime(row, "timestamp", out var responseTime)) return;
                 var key = Key(responseId);
                 state.LatestResponseKey = key;
-                var record = new TokenUsage(responseTime, CodexModel(payload) ?? state.Model, usage.Value.Normalize(), key);
-                state.Responses.TryAdd(key, new CodexResponse(record, ReadCodexCounts(Field(payload, "thread_token_usage"))));
+                var model = CodexModel(payload);
+                var record = new TokenUsage(responseTime, model ?? state.Model, usage.Value.Normalize(), key);
+                state.Responses.TryAdd(key, new CodexResponse(record, ReadCodexCounts(Field(payload, "thread_token_usage")), ExplicitModel: model));
                 TryCountCompaction(state, entries, key);
                 return;
             case "compacted":
@@ -251,17 +266,18 @@ internal static class TokenLogParsers
         var tokens = delta.Normalize();
         if (tokens.Total == 0) return;
 
-        string? responseKey = null;
+        string? responseKey = null, responseModel = null;
         if (state.LatestResponseKey is { } latest && state.Responses.TryGetValue(latest, out var response) &&
             (response.Usage.Tokens == tokens || (total is not null && response.ThreadTotal == total)))
         {
             responseKey = latest;
+            responseModel = response.ExplicitModel;
             state.LatestResponseKey = null;
             state.Responses.Remove(latest);
             if (response.Counted) return;
         }
         state.Model = CodexModel(payload) ?? CodexModel(info) ?? state.Model;
-        entries.Add(new TokenUsage(time, state.Model, tokens, responseKey));
+        entries.Add(new TokenUsage(time, responseModel ?? state.Model, tokens, responseKey));
     }
 
     static string? CodexModel(JsonElement value) =>

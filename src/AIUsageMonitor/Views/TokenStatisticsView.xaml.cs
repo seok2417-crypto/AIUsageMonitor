@@ -134,7 +134,8 @@ public partial class TokenStatisticsView : UserControl
         EmptyNote.Text = data.FileCount == 0 ? "이 PC에서 읽을 수 있는 세션 기록이 없습니다." : "선택한 기간에 집계된 토큰이 없습니다.";
         Coverage.Text = data.ReadFailures == 0 && data.SkippedRecords == 0
             ? $"세션 파일 {data.FileCount:N0}개 · 로컬에서만 집계"
-            : $"세션 파일 {data.FileCount:N0}개 · 읽지 못한 파일 {data.ReadFailures:N0}개 · 건너뛴 기록 {data.SkippedRecords:N0}건";
+            : $"세션 {data.FileCount:N0}개 · 파일·폴더 읽기 실패 {data.ReadFailures:N0}건 · 건너뛴 기록 {data.SkippedRecords:N0}건"
+                + (data.ReadFailures > 0 ? " · 일부 이전 집계가 포함될 수 있습니다" : "");
         if (!hasData) return;
 
         var categories = new (string Name, long Tokens, string Color, ColumnDefinition Column)[]

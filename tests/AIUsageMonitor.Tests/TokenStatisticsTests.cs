@@ -145,6 +145,93 @@ public sealed class TokenStatisticsTests : IDisposable
     }
 
     [Fact]
+    public void CopiesWithoutStepIdsKeepRepeatedRowsInOneConversation()
+    {
+        var first = Create(AntigravityCliBrain, "shared/.system_generated/logs", "transcript.jsonl");
+        var second = Create(AntigravityIdeBrain, "shared/.system_generated/logs", "transcript.jsonl");
+        var row = JsonSerializer.Serialize(new { source = "MODEL", model = "gemini", input_tokens = 50,
+            created_at = "2026-11-23T01:00:00Z" });
+        File.WriteAllLines(first, [row, row]);
+        File.WriteAllLines(second, [row]);
+        Assert.Equal(100, Open(withAntigravity: true).Refresh().Days.Single().Tokens.Total);
+    }
+
+    [Fact]
+    public void MergeConversationCopiesByStep()
+    {
+        var orca = Path.Combine(_root, "agy-sessions");
+        var first = Create(AntigravityCliBrain, "shared/.system_generated/logs", "transcript.jsonl");
+        var second = Create(orca, "one/brain/shared/.system_generated/logs", "transcript.jsonl");
+        var step = AntigravityStep(1, "gemini", 100, 0, 0);
+        File.WriteAllLines(first, [step, AntigravityStep(3, "gemini", 50, 0, 0)]);
+        File.WriteAllLines(second, [step, AntigravityStep(2, "gemini", 200, 0, 0)]);
+        var index = new TokenLogIndex(IndexPath, Codex, Claude, TimeZoneInfo.Utc, [AntigravityCliBrain], orca);
+        Assert.Equal(350, index.Refresh().Days.Single().Tokens.Total);
+        File.AppendAllText(second, AntigravityStep(1, "gemini", 110, 0, 0) + "\n");
+        Assert.Equal(360, index.Refresh().Days.Single().Tokens.Total);
+    }
+
+    [Fact]
+    public void MissingRootKeepsOnlyItsCachedRecordsUntilRecovery()
+    {
+        var orca = Path.Combine(_root, "agy-sessions");
+        TokenLogIndex NewIndex() => new(IndexPath, Codex, Claude, TimeZoneInfo.Utc, [AntigravityCliBrain], orca);
+        var path = Create(orca, "one/brain/a/.system_generated/logs", "transcript.jsonl");
+        File.WriteAllLines(path, [AntigravityStep(1, "gemini", 100, 0, 0)]);
+        var cli = Create(AntigravityCliBrain, "b/.system_generated/logs", "transcript.jsonl");
+        File.WriteAllLines(cli, [AntigravityStep(1, "gemini", 50, 0, 0)]);
+        Assert.Equal(150, NewIndex().Refresh().Days.Single().Tokens.Total);
+        Directory.Move(orca, orca + "-offline");
+        File.AppendAllText(cli, AntigravityStep(2, "gemini", 20, 0, 0) + "\n");
+        var missing = NewIndex().Refresh();
+        Assert.Equal(170, missing.Days.Single().Tokens.Total);
+        Assert.True(missing.ReadFailures > 0);
+        Directory.Move(orca + "-offline", orca);
+        File.Delete(path);
+        var recovered = NewIndex().Refresh();
+        Assert.Equal(70, recovered.Days.Single().Tokens.Total);
+        Assert.Equal(0, recovered.ReadFailures);
+    }
+
+    [Fact]
+    public void CompleteFinalJsonWithoutNewlineCountsOnce()
+    {
+        var path = Create(Codex, "sessions", "rollout-tail.jsonl");
+        File.WriteAllText(path, Context("A") + "\n" + Count(100, 0, 0, 10));
+        Assert.Equal(110, Open().Refresh().Days.Single().Tokens.Total);
+        File.AppendAllText(path, "\n" + Count(200, 0, 0, 20));
+        Assert.Equal(220, Open().Refresh().Days.Single().Tokens.Total);
+        File.AppendAllText(path, "\n");
+        Assert.Equal(220, Open().Refresh().Days.Single().Tokens.Total);
+    }
+
+    [Fact]
+    public void MatchedResponseModelOverridesContextForOneResponse()
+    {
+        var path = Create(Codex, "sessions", "rollout-model.jsonl");
+        var record = JsonSerializer.Serialize(new { type = "token_usage_record", timestamp = "2026-11-23T01:00:00Z",
+            payload = new { response_id = "r", model = "B", usage = Usage(100, 0, 0, 10) } });
+        File.WriteAllLines(path, [Context("A"), record, Count(100, 0, 0, 10), Count(120, 0, 0, 15)]);
+        var days = Open().Refresh().Days;
+        Assert.Equal(110, days.Single(d => d.Model == "B").Tokens.Total);
+        Assert.Equal(25, days.Single(d => d.Model == "A").Tokens.Total);
+    }
+
+    [Fact]
+    public async Task OrcaActivityFromNewSessionSignalsCollector()
+    {
+        var orca = Path.Combine(_root, "agy-sessions");
+        await using var collector = new AIUsageMonitor.Services.AntigravityCollector([], null, orcaSessionsRoot: orca);
+        var signaled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        collector.DataMayHaveChanged += (_, _) => signaled.TrySetResult();
+        collector.EnsureActivityWatchers();
+        var db = Create(orca, "one/conversations", "test.db-wal");
+        collector.EnsureActivityWatchers();
+        File.WriteAllText(db, "test");
+        await signaled.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
     public void OrcaSessionsDiscoveredOnRefreshWithoutCountingCliCopiesOrNestedWorkspaces()
     {
         var orca = Path.Combine(_root, "orca", "agy-sessions");

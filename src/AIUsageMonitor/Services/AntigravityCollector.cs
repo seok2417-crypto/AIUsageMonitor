@@ -23,8 +23,8 @@ public sealed class AntigravityCollector : IUsageCollector
 
     readonly SemaphoreSlim _gate = new(1, 1);
     readonly object _watchLock = new();
-    readonly List<FileSystemWatcher> _watchers = new();
-    readonly HashSet<string> _watchedDirs = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, FileSystemWatcher> _watchers = new(StringComparer.OrdinalIgnoreCase);
+    readonly string? _orcaSessionsRoot;
     readonly Func<DateTimeOffset> _now;
     readonly IReadOnlyList<string> _activityDirs;
     readonly Func<CancellationToken, Task<CollectResult>>? _collectOverride;
@@ -34,12 +34,13 @@ public sealed class AntigravityCollector : IUsageCollector
     long _lastSignalTicks;
     volatile bool _disposed;
 
-    public AntigravityCollector() : this(null, null) { }
+    public AntigravityCollector() : this(null, null, orcaSessionsRoot: AppPaths.OrcaAgySessions) { }
 
     internal AntigravityCollector(IReadOnlyList<string>? activityDirs, Func<DateTimeOffset>? now,
-        Func<CancellationToken, Task<CollectResult>>? collectOverride = null)
+        Func<CancellationToken, Task<CollectResult>>? collectOverride = null, string? orcaSessionsRoot = null)
     {
         _now = now ?? (() => DateTimeOffset.UtcNow);
+        _orcaSessionsRoot = orcaSessionsRoot;
         _activityDirs = activityDirs ?? Array.ConvertAll(AppPaths.AntigravityHomes, home => Path.Combine(home, "conversations"));
         _collectOverride = collectOverride;
     }
@@ -48,7 +49,7 @@ public sealed class AntigravityCollector : IUsageCollector
     public bool SupportsPolling => true;
 
     /// <summary>
-    /// Antigravity(CLI·IDE)에서 대화가 진행되면(conversations 폴더의 대화 파일 변경) 발생한다. 한도 사용량은 대화할 때만
+    /// Antigravity(CLI·IDE·Orca)에서 대화가 진행되면(conversations 폴더의 대화 파일 변경) 발생한다. 한도 사용량은 대화할 때만
     /// 바뀌므로 이 신호로 다음 확인을 앞당긴다. 자기 조회(<c>agy --print /usage</c>)도 대화 파일을 건드릴 수 있어
     /// 조회 진행 중과 종료 후 <see cref="SelfActivityGrace"/> 동안 들어온 파일 이벤트는 무시한다.
     /// </summary>
@@ -131,11 +132,33 @@ public sealed class AntigravityCollector : IUsageCollector
         lock (_watchLock)
         {
             if (_disposed) return;
-            foreach (var dir in _activityDirs)
+            var dirs = new HashSet<string>(_activityDirs, StringComparer.OrdinalIgnoreCase);
+            if (_orcaSessionsRoot is not null && Directory.Exists(_orcaSessionsRoot))
             {
-                if (_watchedDirs.Contains(dir) || !Directory.Exists(dir)) continue;
                 try
                 {
+                    var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint };
+                    if (!File.GetAttributes(_orcaSessionsRoot).HasFlag(FileAttributes.ReparsePoint))
+                        foreach (var session in Directory.EnumerateDirectories(_orcaSessionsRoot, "*", options))
+                            dirs.Add(Path.Combine(session, "conversations"));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Log.Warn($"Orca 세션 폴더 확인 실패: {ex.GetType().Name}");
+                }
+            }
+            foreach (var dir in new List<string>(_watchers.Keys))
+            {
+                if (dirs.Contains(dir) && Directory.Exists(dir) && _watchers[dir].EnableRaisingEvents) continue;
+                _watchers[dir].Dispose();
+                _watchers.Remove(dir);
+            }
+            foreach (var dir in dirs)
+            {
+                if (_watchers.ContainsKey(dir) || !Directory.Exists(dir)) continue;
+                try
+                {
+                    if (File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint)) continue;
                     var watcher = new FileSystemWatcher(dir)
                     {
                         IncludeSubdirectories = false,
@@ -145,8 +168,7 @@ public sealed class AntigravityCollector : IUsageCollector
                     watcher.Created += OnActivity;
                     watcher.Renamed += OnActivity;
                     watcher.EnableRaisingEvents = true;
-                    _watchers.Add(watcher);
-                    _watchedDirs.Add(dir);
+                    _watchers.Add(dir, watcher);
                 }
                 catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
                 {
@@ -235,7 +257,7 @@ public sealed class AntigravityCollector : IUsageCollector
         lock (_watchLock)
         {
             _disposed = true;
-            foreach (var watcher in _watchers)
+            foreach (var watcher in _watchers.Values)
             {
                 watcher.EnableRaisingEvents = false;
                 watcher.Dispose();

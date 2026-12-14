@@ -14,7 +14,7 @@ namespace AIUsageMonitor.Core.Tokens;
 internal sealed class TokenLogIndex(string cachePath, string codexHome, string claudeHome, TimeZoneInfo timeZone,
     IReadOnlyList<string>? antigravityBrainRoots = null, string? orcaSessionsRoot = null)
 {
-    const int Version = 3;
+    const int Version = 4;
     const int BufferSize = 128 * 1024;
     const int MaxLineLength = 32 * 1024 * 1024;
     static readonly JsonSerializerOptions CacheOptions = new() { IgnoreReadOnlyProperties = true };
@@ -22,7 +22,7 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
     {
         RecurseSubdirectories = true,
         AttributesToSkip = FileAttributes.ReparsePoint,
-        IgnoreInaccessible = true
+        IgnoreInaccessible = false
     };
 
     readonly object _gate = new();
@@ -38,19 +38,50 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
         var current = _index ??= Load();
         var next = new IndexData();
         var readFailures = 0;
-        foreach (var (file, provider) in Discover())
+        var codexNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (root, provider, enumerate) in Sources())
         {
-            token.ThrowIfCancellationRequested();
-            var key = TokenLogParsers.Key(file.FullName.ToUpperInvariant());
-            current.Files.TryGetValue(key, out var previous);
+            var rootKey = TokenLogParsers.Key(Path.GetFullPath(root).ToUpperInvariant());
+            FileInfo[] discovered;
             try
             {
-                next.Files.Add(key, Scan(file, provider, previous, token));
+                discovered = enumerate().ToArray();
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ZstdException or InvalidDataException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                readFailures++;
-                if (previous is not null) next.Files.Add(key, previous);
+                // A missing optional installation is normal. A previously indexed root going offline is not.
+                var cached = current.Files.Where(pair => pair.Value.RootKey == rootKey).ToArray();
+                if (cached.Length != 0 || ex is not (DirectoryNotFoundException or FileNotFoundException))
+                    readFailures++;
+                foreach (var (key, old) in cached)
+                    if (old.Provider != TokenProvider.Codex || codexNames.Add(old.LogKey))
+                        next.Files.TryAdd(key, old);
+                continue;
+            }
+
+            foreach (var file in discovered)
+            {
+                token.ThrowIfCancellationRequested();
+                var key = TokenLogParsers.Key(file.FullName.ToUpperInvariant());
+                if (next.Files.ContainsKey(key)) continue;
+                var logKey = provider switch
+                {
+                    TokenProvider.Codex => TokenLogParsers.Key((file.Name.EndsWith(".zst", StringComparison.OrdinalIgnoreCase)
+                        ? file.Name[..^4] : file.Name).ToUpperInvariant()),
+                    TokenProvider.Antigravity => TokenLogParsers.Key(file.Directory!.Parent!.Parent!.Name.ToUpperInvariant()),
+                    _ => key
+                };
+                if (provider == TokenProvider.Codex && !codexNames.Add(logKey)) continue;
+                current.Files.TryGetValue(key, out var previous);
+                try
+                {
+                    next.Files.Add(key, Scan(file, provider, previous, rootKey, logKey, token));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ZstdException or InvalidDataException)
+                {
+                    readFailures++;
+                    if (previous is not null) next.Files.Add(key, previous);
+                }
             }
         }
 
@@ -78,67 +109,50 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
         return new IndexData();
     }
 
-    IEnumerable<(FileInfo File, TokenProvider Provider)> Discover()
+    IEnumerable<(string Root, TokenProvider Provider, Func<IEnumerable<FileInfo>> Enumerate)> Sources()
     {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Prefer live Codex sessions over archives and plain files over compressed copies.
         foreach (var root in new[] { Path.Combine(codexHome, "sessions"), Path.Combine(codexHome, "archived_sessions") })
-        {
-            // A live copy wins over an archive. Within the same root the plain file wins.
-            foreach (var pattern in new[] { "rollout-*.jsonl", "rollout-*.jsonl.zst" })
-            {
-                foreach (var file in FindFiles(root, pattern))
-                {
-                    var name = file.Name.EndsWith(".zst", StringComparison.OrdinalIgnoreCase) ? file.Name[..^4] : file.Name;
-                    if (seen.Add(name)) yield return (file, TokenProvider.Codex);
-                }
-            }
-        }
+            yield return (root, TokenProvider.Codex, () => FindFiles(root, "rollout-*.jsonl")
+                .Concat(FindFiles(root, "rollout-*.jsonl.zst")));
 
-        foreach (var file in FindFiles(Path.Combine(claudeHome, "projects"), "*.jsonl"))
-            yield return (file, TokenProvider.ClaudeCode);
-
-        // Antigravity: 대화 폴더 바로 아래만 본다. 작업 폴더(scratch 등)는 재귀 탐색하지 않는다.
-        var conversations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var roots = antigravityBrainRoots ?? [];
-        var orcaBrains = Subdirectories(orcaSessionsRoot).Select(dir => Path.Combine(dir.FullName, "brain"));
-        foreach (var root in roots.Concat(orcaBrains))
-        {
-            foreach (var folder in Subdirectories(root))
-            {
-                var transcript = new FileInfo(Path.Combine(folder.FullName, ".system_generated", "logs", "transcript.jsonl"));
-                if (transcript.Exists && !transcript.Attributes.HasFlag(FileAttributes.ReparsePoint) && conversations.Add(folder.Name))
-                    yield return (transcript, TokenProvider.Antigravity);
-            }
-        }
+        var projects = Path.Combine(claudeHome, "projects");
+        yield return (projects, TokenProvider.ClaudeCode, () => FindFiles(projects, "*.jsonl"));
+        foreach (var root in antigravityBrainRoots ?? [])
+            yield return (root, TokenProvider.Antigravity, () => Transcripts(new DirectoryInfo(root)));
+        if (!string.IsNullOrEmpty(orcaSessionsRoot))
+            yield return (orcaSessionsRoot, TokenProvider.Antigravity, () =>
+                Subdirectories(new DirectoryInfo(orcaSessionsRoot))
+                    .SelectMany(session => session.EnumerateDirectories("brain", Shallow))
+                    .SelectMany(Transcripts));
     }
 
-    static DirectoryInfo[] Subdirectories(string? root)
-    {
-        if (string.IsNullOrEmpty(root)) return [];
-        try
-        {
-            var directory = new DirectoryInfo(root);
-            if (!directory.Exists || directory.Attributes.HasFlag(FileAttributes.ReparsePoint)) return [];
-            return directory.EnumerateDirectories("*", Shallow).ToArray();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return []; }
-    }
+    static IEnumerable<DirectoryInfo> Subdirectories(DirectoryInfo directory) =>
+        File.GetAttributes(directory.FullName).HasFlag(FileAttributes.ReparsePoint)
+            ? [] : directory.EnumerateDirectories("*", Shallow);
+
+    // Inspect only the expected paths, never scratch workspaces or linked directories.
+    static IEnumerable<FileInfo> Transcripts(DirectoryInfo brain) =>
+        Subdirectories(brain)
+            .SelectMany(folder => folder.EnumerateDirectories(".system_generated", Shallow))
+            .SelectMany(system => system.EnumerateDirectories("logs", Shallow))
+            .SelectMany(logs => logs.EnumerateFiles("transcript.jsonl", Shallow));
 
     static readonly EnumerationOptions Shallow = new()
     {
         RecurseSubdirectories = false,
         AttributesToSkip = FileAttributes.ReparsePoint,
-        IgnoreInaccessible = true
+        IgnoreInaccessible = false
     };
 
     static IEnumerable<FileInfo> FindFiles(string root, string pattern)
     {
         var directory = new DirectoryInfo(root);
-        return directory.Exists && !directory.Attributes.HasFlag(FileAttributes.ReparsePoint)
+        return !File.GetAttributes(root).HasFlag(FileAttributes.ReparsePoint)
             ? directory.EnumerateFiles(pattern, Discovery) : [];
     }
 
-    static FileState Scan(FileInfo file, TokenProvider provider, FileState? previous, CancellationToken token)
+    static FileState Scan(FileInfo file, TokenProvider provider, FileState? previous, string rootKey, string logKey, CancellationToken token)
     {
         var created = file.CreationTimeUtc.Ticks;
         var modified = file.LastWriteTimeUtc.Ticks;
@@ -152,7 +166,7 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
             length > previous.Length && ReadSignature(source, previous.Offset) == previous.Signature;
         var state = resume
             ? previous! with { Entries = new(previous!.Entries), Codex = previous.Codex.Copy() }
-            : new FileState { Provider = provider };
+            : new FileState { Provider = provider, RootKey = rootKey, LogKey = logKey };
         state = state with { Created = created, Modified = modified, Length = length };
         source.Position = state.Offset;
         if (compressed)
@@ -220,7 +234,7 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
                 }
             }
 
-            if (sealedFile && line.WrittenCount > 0 && !dropping) Parse(line.WrittenMemory);
+            if (line.WrittenCount > 0 && !dropping) Parse(line.WrittenMemory, tail: !sealedFile);
             if (sealedFile && dropping) state.Skipped++;
             if (!sealedFile && remaining > 0) throw new EndOfStreamException();
         }
@@ -238,7 +252,7 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
             line.Write(part);
         }
 
-        void Parse(ReadOnlyMemory<byte> bytes)
+        void Parse(ReadOnlyMemory<byte> bytes, bool tail = false)
         {
             if (!TokenLogParsers.MightContainUsage(state.Provider, bytes.Span)) return;
             // The first line may contain a UTF-8 byte order mark.
@@ -246,6 +260,12 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
             try
             {
                 using var json = JsonDocument.Parse(bytes);
+                // A valid record without LF is provisional. Rebuild on the next edit to avoid replay.
+                if (tail)
+                {
+                    state.Offset = 0;
+                    tail = false;
+                }
                 if (state.Provider == TokenProvider.Codex)
                     TokenLogParsers.ReadCodex(json.RootElement, state.Codex, state.Entries);
                 else if (state.Provider == TokenProvider.Antigravity)
@@ -253,6 +273,7 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
                 else
                     TokenLogParsers.ReadClaude(json.RootElement, session, state.Entries);
             }
+            catch (JsonException) when (tail) { /* Still being written. Retry from the last newline. */ }
             catch (JsonException) { state.Skipped++; }
         }
     }
@@ -277,13 +298,15 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
         var claude = files.Where(file => file.Provider == TokenProvider.ClaudeCode).SelectMany(file => file.Entries);
         foreach (var entry in TokenLogParsers.DistinctClaude(claude)) Add(TokenProvider.ClaudeCode, entry);
 
-        var antigravity = files.Where(file => file.Provider == TokenProvider.Antigravity).SelectMany(file => file.Entries);
-        foreach (var entry in TokenLogParsers.DistinctAntigravity(antigravity))
-            Add(TokenProviders.ForAntigravityModel(entry.Model), entry, TokenProviders.AntigravityModelName(entry.Model));
+        var conversations = files.Where(file => file.Provider == TokenProvider.Antigravity)
+            .GroupBy(file => file.LogKey, file => file.Entries);
+        foreach (var copies in conversations)
+            foreach (var entry in TokenLogParsers.DistinctAntigravity(copies))
+                Add(TokenProviders.ForAntigravityModel(entry.Model), entry, TokenProviders.AntigravityModelName(entry.Model));
 
         return new TokenStatisticsData(totals.Select(pair =>
             new TokenDay(pair.Key.Date, pair.Key.Provider, pair.Key.Model, pair.Value)).ToArray(),
-            files.Count, readFailures, files.Sum(file => file.Skipped));
+            files.Select(file => file.LogKey).Distinct().Count(), readFailures, files.Sum(file => file.Skipped));
 
         void Add(TokenProvider provider, TokenUsage usage, string? model = null)
         {
@@ -303,6 +326,8 @@ internal sealed class TokenLogIndex(string cachePath, string codexHome, string c
     sealed record FileState
     {
         public TokenProvider Provider { get; init; }
+        public required string RootKey { get; init; }
+        public required string LogKey { get; init; }
         public long Created { get; init; }
         public long Modified { get; init; }
         public long Length { get; init; }
