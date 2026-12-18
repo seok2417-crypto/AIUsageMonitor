@@ -70,6 +70,7 @@ public partial class App : Application
         Monitor = new UsageMonitor(collectors, () => Settings, persist: !IsDevSimulation);
         Monitor.Changed += _ => QueueRender();
         Monitor.Alerts += alerts => Dispatcher.BeginInvoke(() => ShowAlerts(alerts));
+        if (_claudeCollector != null) _claudeCollector.AuthStateChanged += (_, _) => QueueRender();
         SyncCards();
         RebuildHistoryView();
 
@@ -187,18 +188,21 @@ public partial class App : Application
         var tz = TimeZoneInfo.Local;
         var (linked, current) = IsDevSimulation ? (false, false) : ClaudeLinkState();
         var snaps = new List<ProviderSnapshot>();
+        var claudeRefreshing = Settings.ClaudeDirectQuery &&
+            _claudeCollector?.DirectAuthState == ClaudeCollector.AuthState.Refreshing;
         foreach (var card in Cards)
         {
             var (snap, rateLimitRetry, forecasts) = Monitor.GetDisplayState(card.Provider, now, _main?.IsVisible == true);
             snaps.Add(snap);
             var loginNeeded = card.Provider == ProviderId.Claude && Settings.ClaudeDirectQuery &&
                 _claudeCollector?.DirectAuthState == ClaudeCollector.AuthState.Failed;
-            card.Update(snap, now, tz, linked, current, loginNeeded, rateLimitRetry, forecasts);
+            card.Update(snap, now, tz, linked, current, loginNeeded, rateLimitRetry, forecasts,
+                card.Provider == ProviderId.Claude && claudeRefreshing);
         }
         var resets = ResetItemViewModel.Build(snaps, now, tz, 4);
         Resets.Clear();
         foreach (var r in resets) Resets.Add(r);
-        _tray?.SetTooltip(TrayText.Tooltip(snaps, now));
+        _tray?.SetTooltip(TrayText.Tooltip(snaps, now, claudeRefreshing));
         CheckClaudeAuth();
         _main?.Render(now);
     }

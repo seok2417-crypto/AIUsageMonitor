@@ -24,9 +24,21 @@ public sealed class ClaudeTokenKeeper : ITokenRefresher
 
     readonly JobObject _job;
     readonly SemaphoreSlim _gate = new(1, 1);
+    readonly Func<DateTimeOffset> _now = () => DateTimeOffset.UtcNow;
+    readonly Func<ClaudeLogin> _readLogin = ClaudeLogin.Read;
+    readonly Func<string?, bool, CancellationToken, Task<Outcome>>? _runSession;
     DateTimeOffset _lastAttemptUtc = DateTimeOffset.MinValue;
 
     public ClaudeTokenKeeper(JobObject job) => _job = job;
+
+    internal ClaudeTokenKeeper(Func<ClaudeLogin> readLogin, Func<DateTimeOffset> now,
+        Func<string?, bool, CancellationToken, Task<Outcome>> runSession)
+    {
+        _job = null!;
+        _readLogin = readLogin;
+        _now = now;
+        _runSession = runSession;
+    }
 
     /// <summary>연장 시도가 끝났을 때(성공·실패 모두). 결과로 인증 상태를 정리하고 필요하면 원격 재확인을 예약하는 데 쓴다.</summary>
     public event EventHandler<Outcome>? AttemptFinished;
@@ -56,29 +68,54 @@ public sealed class ClaudeTokenKeeper : ITokenRefresher
     /// <summary>필요할 때만 백그라운드로 갱신 세션을 시작한다. 이미 실행 중이거나 최근에 시도했으면 아무것도 하지 않는다.</summary>
     public void EnsureFreshInBackground()
     {
-        var now = DateTimeOffset.UtcNow;
-        var login = ClaudeLogin.Read();
-        if (!login.CanRefresh(now) || login.AccessExpiresAt is not DateTimeOffset e || e - now > RefreshWindow) return;
-        if (IsRunning || DateTimeOffset.UtcNow - _lastAttemptUtc < RetryGap) return;
-        _ = Task.Run(async () =>
+        var now = _now();
+        var login = _readLogin();
+        var needsRefresh = !login.HasUsableAccess(now) || (login.AccessExpiresAt is DateTimeOffset e && e - now <= RefreshWindow);
+        if (!login.CanRefresh(now) || !needsRefresh) return;
+        // 백그라운드 작업이 스케줄되기 전에 호출 직후부터 IsRunning이 true가 되도록 게이트를 먼저 잡는다.
+        if (!_gate.Wait(0)) return;
+        if (now - _lastAttemptUtc < RetryGap) { _gate.Release(); return; }
+        try
         {
-            var outcome = await RunSessionAsync(null, force: false, CancellationToken.None);
-            AttemptFinished?.Invoke(this, outcome);
-        });
+            _ = Task.Run(async () =>
+            {
+                Outcome outcome;
+                try { outcome = await RunSessionLockedAsync(null, force: false, CancellationToken.None); }
+                finally { _gate.Release(); }
+                AttemptFinished?.Invoke(this, outcome);
+            });
+        }
+        catch
+        {
+            _gate.Release();
+            throw;
+        }
     }
 
     public async Task<Outcome> RunSessionAsync(string? debugFile, bool force, CancellationToken ct)
     {
         if (!await _gate.WaitAsync(0, ct)) return new Outcome(false, null, null, "이미 실행 중", 0);
+        try { return await RunSessionLockedAsync(debugFile, force, ct); }
+        finally { _gate.Release(); }
+    }
+
+    async Task<Outcome> RunSessionLockedAsync(string? debugFile, bool force, CancellationToken ct)
+    {
+        if (_runSession != null)
+        {
+            _lastAttemptUtc = _now();
+            return await _runSession(debugFile, force, ct);
+        }
         var sw = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            _lastAttemptUtc = DateTimeOffset.UtcNow;
-            var login = ClaudeLogin.Read();
+            _lastAttemptUtc = _now();
+            var login = _readLogin();
             var before = login.AccessExpiresAt;
-            if (!force && !login.CanRefresh(DateTimeOffset.UtcNow))
+            var nowUtc = _now();
+            if (!force && !login.CanRefresh(nowUtc))
                 return new Outcome(false, before, before, ClaudeLogin.SignInMessage, 0);
-            if (!force && before is DateTimeOffset b && b - DateTimeOffset.UtcNow > RefreshWindow)
+            if (!force && login.HasUsableAccess(nowUtc) && before is DateTimeOffset b && b - nowUtc > RefreshWindow)
                 return new Outcome(false, before, before, "아직 갱신 시점이 아님", 0);
             var exe = FindClaudeExe();
             if (exe == null) { LastAttemptFailed = true; return new Outcome(false, before, before, "Claude Code CLI를 찾지 못함", 0); }
@@ -136,7 +173,6 @@ public sealed class ClaudeTokenKeeper : ITokenRefresher
             Log.Error("Claude 로그인 연장 세션 실패", ex);
             return new Outcome(false, null, null, "실행 실패: " + ex.GetType().Name, (int)sw.ElapsedMilliseconds);
         }
-        finally { _gate.Release(); }
     }
 }
 

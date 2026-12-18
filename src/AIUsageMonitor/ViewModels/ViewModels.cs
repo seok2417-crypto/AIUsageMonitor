@@ -167,18 +167,22 @@ public sealed class ProviderCardViewModel : Observable
     public ProviderSnapshot? Snapshot { get; private set; }
 
     public void Update(ProviderSnapshot s, DateTimeOffset now, TimeZoneInfo tz, bool claudeLinked, bool claudeLinkCurrent,
-        bool claudeLoginNeeded = false, DateTimeOffset? rateLimitRetry = null, IReadOnlyDictionary<string, QuotaOutlook>? forecasts = null)
+        bool claudeLoginNeeded = false, DateTimeOffset? rateLimitRetry = null, IReadOnlyDictionary<string, QuotaOutlook>? forecasts = null,
+        bool claudeAuthRefreshing = false)
     {
         Snapshot = s;
         var status = ProviderStateMachine.EffectiveStatus(s, now);
+        var authRefreshing = claudeAuthRefreshing && Provider == ProviderId.Claude &&
+            (status == SourceStatus.AuthRequired || s.RetryError == CollectErrorKind.AuthRequired);
+        var displayStatus = authRefreshing && status == SourceStatus.AuthRequired ? SourceStatus.Loading : status;
         var retryAt = rateLimitRetry ?? (s.RetryError == CollectErrorKind.RateLimited ? s.NextRetryUtc : null);
         var rateLimited = status == SourceStatus.RateLimited || retryAt > now;
         var retryNote = retryAt is DateTimeOffset retry && retry > now
             ? $"사용량 조회 제한 · {TimeText.ClockLabel(retry, now, tz)} 자동 확인 예정"
             : s.IsRefreshing ? "사용량을 다시 확인하고 있습니다." : "사용량 조회 제한 · 잠시 후 다시 확인합니다.";
-        IsRefreshing = s.IsRefreshing;
+        IsRefreshing = s.IsRefreshing || authRefreshing;
         HasData = s.HasData;
-        IsLastKnown = s.IsLastKnown || status != SourceStatus.Ok;
+        IsLastKnown = s.IsLastKnown || displayStatus != SourceStatus.Ok;
 
         var plan = s.Account?.Plan;
         var email = Core.Privacy.MaskEmail(s.Account?.Email);
@@ -190,7 +194,7 @@ public sealed class ProviderCardViewModel : Observable
             _ => s.HasData && !IsAntigravity ? "계정 정보 확인 불가" : "",
         };
 
-        (StatusText, StatusGlyph, StatusTone) = (rateLimited ? SourceStatus.RateLimited : status) switch
+        (StatusText, StatusGlyph, StatusTone) = (rateLimited ? SourceStatus.RateLimited : displayStatus) switch
         {
             SourceStatus.Ok when s.IsLastKnown => ("마지막 확인값", "", Tone.Info),
             SourceStatus.Ok => ("정상", "", Tone.Ok),
@@ -203,7 +207,7 @@ public sealed class ProviderCardViewModel : Observable
             SourceStatus.RateLimited => ("잠시 대기", "", Tone.Warning),
             _ => ("확인 실패", "", Tone.Critical),
         };
-        if (s.IsRefreshing && status is SourceStatus.Loading) StatusText = "확인 중";
+        if (IsRefreshing && displayStatus is SourceStatus.Loading) StatusText = "확인 중";
 
         var checkedText = TimeText.Checked(s.ObservedAtUtc, now, tz);
         CheckedText = s.HasData
@@ -211,7 +215,7 @@ public sealed class ProviderCardViewModel : Observable
             : (s.LastAttemptUtc is DateTimeOffset a ? $"{TimeText.Checked(a, now, tz)} 시도" : "");
 
         // 데이터 없음 / 상태 안내
-        EmptyTitle = status switch
+        EmptyTitle = displayStatus switch
         {
             SourceStatus.Loading => "한도를 확인하고 있습니다",
             SourceStatus.NotConfigured when Provider == ProviderId.Claude && claudeLinked => "Claude Code 응답을 기다리는 중",
@@ -222,9 +226,13 @@ public sealed class ProviderCardViewModel : Observable
             SourceStatus.RateLimited => "잠시 후 다시 확인합니다",
             _ => "한도를 확인하지 못했습니다",
         };
-        EmptyMessage = rateLimited ? retryNote : s.Message ?? (status == SourceStatus.Loading ? "처음 연결은 몇 초 걸릴 수 있습니다." : "");
+        EmptyMessage = rateLimited
+            ? retryNote
+            : authRefreshing
+                ? "Claude 로그인을 자동으로 갱신하고 있습니다."
+                : s.Message ?? (displayStatus == SourceStatus.Loading ? "처음 연결은 몇 초 걸릴 수 있습니다." : "");
 
-        (ActionId, ActionText) = (Provider, status) switch
+        (ActionId, ActionText) = (Provider, displayStatus) switch
         {
             (ProviderId.Claude, _) when claudeLoginNeeded => ("login-claude", "Claude 다시 로그인"),
             (ProviderId.Claude, SourceStatus.NotConfigured) when !claudeLinked => ("link-claude", "Claude 연동하기"),
@@ -247,9 +255,9 @@ public sealed class ProviderCardViewModel : Observable
             BannerText = retryNote;
             HasBanner = true;
         }
-        else if (s.HasData && status is not (SourceStatus.Ok or SourceStatus.Loading))
+        else if (s.HasData && displayStatus is not (SourceStatus.Ok or SourceStatus.Loading))
         {
-            BannerText = status == SourceStatus.Stale
+            BannerText = displayStatus == SourceStatus.Stale
                 ? (s.Source == SourceKind.ClaudeStatusline
                     ? "Claude Code를 사용하지 않는 동안은 갱신되지 않습니다. 아래는 마지막 확인값입니다."
                     : "한동안 새 값을 받지 못했습니다. 아래는 마지막 확인값입니다.")
@@ -266,7 +274,7 @@ public sealed class ProviderCardViewModel : Observable
             BannerText = "한도에 도달한 구간이 있어 다른 구간이 여유로워도 사용이 제한될 수 있습니다.";
             HasBanner = true;
         }
-        else if (s.HasData && status == SourceStatus.Ok && s.Message != null)
+        else if (s.HasData && displayStatus == SourceStatus.Ok && s.Message != null && !authRefreshing)
         {
             BannerText = s.Message; // 원격 조회는 실패했지만 다른 출처의 더 최근 값을 표시 중
             HasBanner = true;
@@ -362,12 +370,14 @@ public sealed class ResetItemViewModel
 public static class TrayText
 {
     /// <summary>트레이 툴팁(최대 127자).</summary>
-    public static string Tooltip(IEnumerable<ProviderSnapshot> snaps, DateTimeOffset now)
+    public static string Tooltip(IEnumerable<ProviderSnapshot> snaps, DateTimeOffset now, bool claudeAuthRefreshing = false)
     {
         var lines = new List<string> { "AIUsageMonitor" };
         foreach (var s in snaps)
         {
             var status = ProviderStateMachine.EffectiveStatus(s, now);
+            if (claudeAuthRefreshing && s.Provider == ProviderId.Claude && status == SourceStatus.AuthRequired)
+                status = SourceStatus.Loading;
             string body;
             if (s.HasData)
             {

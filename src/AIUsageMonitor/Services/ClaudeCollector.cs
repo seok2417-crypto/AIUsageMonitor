@@ -98,6 +98,8 @@ public sealed class ClaudeCollector : IUsageCollector
     public event EventHandler? DataMayHaveChanged;
     /// <summary>로그인 연장이 쓸 수 있는 토큰으로 끝나 원격 조회로 인증을 다시 확인해야 할 때.</summary>
     public event EventHandler? RemoteRecheckRequested;
+    /// <summary>로그인 연장 실패 등으로 직접 조회 인증 상태가 바뀌어 화면과 알림을 바로 갱신해야 할 때.</summary>
+    public event EventHandler? AuthStateChanged;
 
     /// <summary>상태줄 기록 파일이 바뀜(감시자는 로컬 재확인만 한다).</summary>
     internal void NotifyBridgeChanged() => DataMayHaveChanged?.Invoke(this, EventArgs.Empty);
@@ -132,6 +134,7 @@ public sealed class ClaudeCollector : IUsageCollector
     {
         var usable = outcome.Refreshed || outcome.ExpiresAfter > _now();
         bool recheck;
+        var stateChanged = false;
         lock (_remoteLock)
         {
             if (usable)
@@ -139,11 +142,16 @@ public sealed class ClaudeCollector : IUsageCollector
                 _authRenewals++;
                 if (_lastDirectFailure?.Error == CollectErrorKind.AuthRequired) { _nextDirectRetryUtc = null; _directFailures = 0; }
             }
-            else if (DirectAuthState == AuthState.Refreshing) DirectAuthState = AuthState.Failed;
-            recheck = usable && DirectAuthState is AuthState.Refreshing or AuthState.Failed;
+            else if (_directAuthState == AuthState.Refreshing)
+            {
+                _directAuthState = AuthState.Failed;
+                stateChanged = true;
+            }
+            recheck = usable && _directAuthState is AuthState.Refreshing or AuthState.Failed;
         }
         Log.Info($"Claude 로그인 연장 결과 반영: 사용 가능={usable}, 재확인={recheck}");
         if (recheck) RemoteRecheckRequested?.Invoke(this, EventArgs.Empty);
+        else if (stateChanged) AuthStateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>
@@ -151,7 +159,8 @@ public sealed class ClaudeCollector : IUsageCollector
     /// 상태줄 기록으로 화면이 대체되더라도 알림을 보낼 수 있도록 따로 보관한다.
     /// </summary>
     public string? DirectQueryProblem { get; private set; }
-    internal AuthState DirectAuthState { get; private set; }
+    AuthState _directAuthState;
+    internal AuthState DirectAuthState { get { lock (_remoteLock) return _directAuthState; } private set => _directAuthState = value; }
 
     public static bool IsStatuslineLinked()
     {
@@ -205,11 +214,11 @@ public sealed class ClaudeCollector : IUsageCollector
         {
             if (localOnly || RemoteRetryUtc > _now())
                 return Fallback(await Task.Run(Bridge, ct), account);
-            // 로그인 만료가 가까우면 Claude Code가 스스로 토큰을 연장하도록 숨김 세션을 백그라운드로 시작한다.
-            _keeper?.EnsureFreshInBackground();
             int renewals;
             var staleAuthFailure = false;
             lock (_remoteLock) renewals = _authRenewals;
+            // 로그인 만료가 가까우면 Claude Code가 스스로 토큰을 연장하도록 숨김 세션을 백그라운드로 시작한다.
+            _keeper?.EnsureFreshInBackground();
             var login = _readLogin();
             var direct = await (_directQuery?.Invoke(account, ct) ?? CollectDirectAsync(account, login, ct));
             lock (_remoteLock)

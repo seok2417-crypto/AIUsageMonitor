@@ -464,4 +464,94 @@ public class CodeReview20261103Tests
         Assert.Equal(2, Volatile.Read(ref direct));
         Assert.Equal(2, keeper.Starts); // 연장 필요 여부 확인도 원격 조회 두 번에서만 했다
     }
+
+    [Fact]
+    public async Task Startup_expired_access_token_marks_refreshing_immediately_without_login_prompt()
+    {
+        var now = T0;
+        var login = ClaudeLogin.Parse("""{"claudeAiOauth":{"accessToken":"expired","refreshToken":"valid","expiresAt":0}}""");
+        var releaseRenewal = new TaskCompletionSource<ClaudeTokenKeeper.Outcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var keeper = new ClaudeTokenKeeper(() => Volatile.Read(ref login), () => now, (_, _, _) => releaseRenewal.Task);
+        var replies = new Queue<CollectResult>(new[]
+        {
+            CollectResult.Fail(CollectErrorKind.AuthRequired, ClaudeLogin.SignInMessage, SourceKind.ClaudeOAuthUsage),
+            Data(SourceKind.ClaudeOAuthUsage, "a", Window("five_hour", 15, T0)),
+        });
+        await using var collector = new ClaudeCollector(() => new AppSettings { ClaudeDirectQuery = true },
+            (_, _) => Task.FromResult(replies.Dequeue()),
+            _ => CollectResult.Fail(CollectErrorKind.NotConfigured, "none", SourceKind.ClaudeStatusline),
+            () => now, keeper: keeper, readLogin: () => Volatile.Read(ref login));
+        var rechecks = 0;
+        collector.RemoteRecheckRequested += (_, _) => rechecks++;
+        var alerts = new ClaudeAuthAlertGate();
+
+        // 동기 즉시 실패하는 첫 조회에서도 백그라운드 연장이 시작된 직후부터 Refreshing으로 판정되어 알림이 뜨지 않아야 한다.
+        var first = await collector.CollectAsync(CancellationToken.None);
+        Assert.True(keeper.IsRunning);
+        Assert.Equal(ClaudeCollector.AuthState.Refreshing, collector.DirectAuthState);
+        Assert.False(alerts.ShouldNotify(collector.DirectAuthState, collector.DirectQueryProblem));
+
+        // 1) 데이터 없음: 로그인 필요 대신 확인 중으로 표시되고 액션 버튼이 없어야 한다.
+        var emptySnap = Apply(first);
+        var card = new ProviderCardViewModel(ProviderId.Claude);
+        card.Update(emptySnap, now, TimeZoneInfo.Utc, true, true, claudeLoginNeeded: false, claudeAuthRefreshing: true);
+        Assert.Equal("확인 중", card.StatusText);
+        Assert.True(card.IsRefreshing);
+        Assert.False(card.HasAction);
+        Assert.DoesNotContain("다시 로그인", card.EmptyMessage);
+        Assert.Contains("확인 중", TrayText.Tooltip(new[] { emptySnap }, now, claudeAuthRefreshing: true));
+
+        // 2) 캐시 데이터 있음: 배너나 로그인 필요 배지 없이 마지막 확인값을 조용히 유지한다.
+        var cachedSnap = Apply(Data(SourceKind.ClaudeOAuthUsage, "a", Window("five_hour", 10, T0.AddMinutes(-5))), first);
+        card.Update(cachedSnap, now, TimeZoneInfo.Utc, true, true, claudeLoginNeeded: false, claudeAuthRefreshing: true);
+        Assert.Equal("확인 중", card.StatusText);
+        Assert.False(card.HasBanner);
+        Assert.False(card.HasAction);
+
+        // 3) 상태줄 대체 데이터에 원격 실패 문구가 붙은 경우에도 자동 갱신 중에는 배너를 숨긴다.
+        var statuslineFallback = Apply(Data(SourceKind.ClaudeStatusline, "a", Window("five_hour", 12, T0)) with
+        {
+            Message = "계정 직접 조회 실패: " + ClaudeLogin.SignInMessage,
+            RetryError = CollectErrorKind.AuthRequired,
+        });
+        card.Update(statuslineFallback, now, TimeZoneInfo.Utc, true, true, claudeLoginNeeded: false, claudeAuthRefreshing: true);
+        Assert.False(card.HasBanner);
+        Assert.False(card.HasAction);
+
+        // 몇 초 뒤 토큰 연장이 끝나면 원격 재확인이 요청되고 정상 상태로 전환된다.
+        Volatile.Write(ref login, ClaudeLogin.Parse("""{"claudeAiOauth":{"accessToken":"fresh","refreshToken":"valid","expiresAt":4102444800000}}"""));
+        releaseRenewal.SetResult(new ClaudeTokenKeeper.Outcome(true, T0.AddHours(-1), T0.AddHours(8), "refreshed", 100));
+        await UntilAsync(() => Volatile.Read(ref rechecks) == 1);
+        Assert.False(keeper.IsRunning);
+
+        var second = await collector.CollectAsync(CancellationToken.None);
+        Assert.True(second.Success);
+        Assert.Equal(ClaudeCollector.AuthState.Healthy, collector.DirectAuthState);
+        Assert.False(alerts.ShouldNotify(collector.DirectAuthState, collector.DirectQueryProblem));
+    }
+
+    [Fact]
+    public async Task Startup_renewal_failure_raises_auth_state_changed_and_alerts_once()
+    {
+        var now = T0;
+        var login = ClaudeLogin.Parse("""{"claudeAiOauth":{"accessToken":"expired","refreshToken":"valid","expiresAt":0}}""");
+        var releaseRenewal = new TaskCompletionSource<ClaudeTokenKeeper.Outcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var keeper = new ClaudeTokenKeeper(() => login, () => now, (_, _, _) => releaseRenewal.Task);
+        await using var collector = new ClaudeCollector(() => new AppSettings { ClaudeDirectQuery = true },
+            (_, _) => Task.FromResult(CollectResult.Fail(CollectErrorKind.AuthRequired, ClaudeLogin.SignInMessage, SourceKind.ClaudeOAuthUsage)),
+            _ => CollectResult.Fail(CollectErrorKind.NotConfigured, "none", SourceKind.ClaudeStatusline),
+            () => now, keeper: keeper, readLogin: () => login);
+        var stateChanges = 0;
+        collector.AuthStateChanged += (_, _) => Interlocked.Increment(ref stateChanges);
+        var alerts = new ClaudeAuthAlertGate();
+
+        await collector.CollectAsync(CancellationToken.None);
+        Assert.Equal(ClaudeCollector.AuthState.Refreshing, collector.DirectAuthState);
+        Assert.False(alerts.ShouldNotify(collector.DirectAuthState, collector.DirectQueryProblem));
+
+        releaseRenewal.SetResult(new ClaudeTokenKeeper.Outcome(false, T0.AddHours(-1), T0.AddHours(-1), "failed", 100));
+        await UntilAsync(() => Volatile.Read(ref stateChanges) == 1);
+        Assert.Equal(ClaudeCollector.AuthState.Failed, collector.DirectAuthState);
+        Assert.True(alerts.ShouldNotify(collector.DirectAuthState, collector.DirectQueryProblem));
+    }
 }
