@@ -2,7 +2,7 @@
   <PropertyGroup>
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
-    <Version>1.4.7</Version>
+    <Version>1.4.8</Version>
     <Company>AIUsageMonitor</Company>
     <Product>AIUsageMonitor</Product>
     <Copyright>Copyright (c) 2026</Copyright>

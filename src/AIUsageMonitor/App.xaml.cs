@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
@@ -28,6 +29,7 @@ public partial class App : Application
     public string[] Args { get; set; } = Array.Empty<string>();
     public AppSettings Settings { get; private set; } = new();
     public UsageMonitor Monitor { get; private set; } = null!;
+    public CliUpdaterService? CliUpdater { get; private set; }
     public ObservableCollection<ProviderCardViewModel> Cards { get; } = new();
     public ObservableCollection<ResetItemViewModel> Resets { get; } = new();
     public ObservableCollection<AlertHistoryRow> AlertHistoryView { get; } = new();
@@ -43,6 +45,7 @@ public partial class App : Application
     JobObject? _job;
     ClaudeCollector? _claudeCollector;
     readonly ClaudeAuthAlertGate _claudeAuthAlert = new();
+    readonly CancellationTokenSource _appCts = new();
     DispatcherTimer? _uiTimer;
     bool _renderQueued;
     (DateTime stamp, bool linked, bool current) _linkCache = (DateTime.MinValue, false, false);
@@ -68,6 +71,7 @@ public partial class App : Application
             ? Enum.GetValues<ProviderId>().Select(p => new DevSimulationCollector(p, ArgValue("--dev-sim") ?? "normal")).ToArray()
             : [new CodexCollector(_job), _claudeCollector = new ClaudeCollector(() => Settings, new ClaudeTokenKeeper(_job)), new AntigravityCollector()];
         Monitor = new UsageMonitor(collectors, () => Settings, persist: !IsDevSimulation);
+        if (!IsDevSimulation) CliUpdater = new CliUpdaterService(_job, Monitor);
         Monitor.Changed += _ => QueueRender();
         Monitor.Alerts += alerts => Dispatcher.BeginInvoke(() => ShowAlerts(alerts));
         if (_claudeCollector != null) _claudeCollector.AuthStateChanged += (_, _) => QueueRender();
@@ -88,6 +92,21 @@ public partial class App : Application
         if (!HasArg("--background")) _main.Show();
         OnDashboardVisibilityChanged();
         Monitor.Start();
+        if (CliUpdater != null)
+        {
+            var updater = CliUpdater;
+            var ct = _appCts.Token;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+                    await updater.CheckAllAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { Log.Warn($"시작 시 CLI 업데이트 확인 실패: {ex.GetType().Name}"); }
+            });
+        }
 
         // 카운트다운·오래됨 표시는 로컬 계산(서버 요청 없음)
         _uiTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(15) };
@@ -347,15 +366,27 @@ public partial class App : Application
         if (IsExiting) return;
         IsExiting = true;
         Log.Info("종료 요청");
+        if (CliUpdater?.IsUpgrading == true)
+        {
+            _tray?.ShowBalloon("CLI 업데이트 완료 후 종료합니다", "설치 손상을 막기 위해 진행 중인 업데이트가 끝날 때까지 기다립니다.", false);
+            await CliUpdater.ShutdownAsync(TimeSpan.FromMinutes(5));
+        }
+        else if (CliUpdater != null)
+        {
+            await CliUpdater.ShutdownAsync(TimeSpan.FromSeconds(2));
+        }
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         SystemEvents.TimeChanged -= OnTimeChanged;
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         _uiTimer?.Stop();
+        _appCts.Cancel();
         _tray?.Dispose();
         _popup?.Close();
         _main?.Close();
         try { await Monitor.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)); }
         catch (Exception ex) { Log.Warn($"종료 정리 지연: {ex.GetType().Name}"); }
+        CliUpdater?.Dispose();
+        _appCts.Dispose();
         _job?.Dispose(); // 남은 자식 프로세스도 함께 정리
         Log.Info("종료 완료");
         Shutdown();

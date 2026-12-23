@@ -146,10 +146,29 @@ public sealed class CodexCollector : IUsageCollector
         finally { _gate.Release(); }
     }
 
+    /// <summary>CLI 업데이트 전 파일 잠금을 풀기 위해 진행 중인 조회가 끝난 뒤 보조 프로세스를 강제 종료한다.</summary>
+    public async Task ForceReleaseAsync(CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try { await ResetServerAsync().ConfigureAwait(false); }
+        finally { _gate.Release(); }
+    }
+
     async Task ResetServerAsync()
     {
         if (_server != null) { _server.Notification -= OnNotification; await _server.DisposeAsync(); _server = null; }
     }
 
-    public async ValueTask DisposeAsync() => await ResetServerAsync();
+    public async ValueTask DisposeAsync()
+    {
+        if (await _gate.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false))
+        {
+            try { await ResetServerAsync().ConfigureAwait(false); }
+            finally { _gate.Release(); }
+        }
+        else
+        {
+            await ResetServerAsync().ConfigureAwait(false);
+        }
+    }
 }

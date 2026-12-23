@@ -20,12 +20,15 @@ public sealed class UsageMonitor : IAsyncDisposable
         public required IUsageCollector Collector;
         public required ProviderStateMachine State;
         public Task? InFlight;
+        public CancellationTokenSource? RequestCts;
         public DateTimeOffset NextDueUtc = DateTimeOffset.MinValue;
         public DateTimeOffset LastStartUtc = DateTimeOffset.MinValue;
         public CancellationTokenSource? Debounce;
         public bool PendingLocalRefresh;
         /// <summary>진행 중 요청이 끝난 뒤 원격 재확인(로그인 연장 완료)을 한 번 더 해야 함.</summary>
         public bool PendingRemoteRecheck;
+        /// <summary>CLI 업데이트 중 일시 중지 참조 수. 0보다 크면 새 수집을 시작하지 않는다.</summary>
+        public int SuspendCount;
     }
 
     public static readonly TimeSpan ForegroundInterval = TimeSpan.FromSeconds(60);
@@ -161,13 +164,16 @@ public sealed class UsageMonitor : IAsyncDisposable
         foreach (var rt in _rt.Values)
         {
             if (!Enabled(rt.Collector.Provider)) continue;
+            bool suspended;
+            lock (_lock) suspended = rt.SuspendCount > 0;
+            if (suspended) continue;
             if (rt.Collector is ClaudeCollector claude && claude.CheckForNewLogin())
             {
                 StartRefresh(rt, now, remoteRecheck: true);
                 continue;
             }
             bool due;
-            lock (_lock) due = rt.InFlight == null && now >= rt.NextDueUtc;
+            lock (_lock) due = rt.SuspendCount == 0 && rt.InFlight == null && now >= rt.NextDueUtc;
             if (due) StartRefresh(rt, now);
         }
         // 카운트다운·오래됨 표시 갱신은 UI 타이머가 담당한다.
@@ -181,6 +187,9 @@ public sealed class UsageMonitor : IAsyncDisposable
         foreach (var rt in _rt.Values)
         {
             if (!Enabled(rt.Collector.Provider)) continue;
+            bool suspended;
+            lock (_lock) suspended = rt.SuspendCount > 0;
+            if (suspended) continue;
             if (rt.Collector is ClaudeCollector claude && claude.CheckForNewLogin())
             {
                 started |= StartRefresh(rt, now, remoteRecheck: true);
@@ -188,7 +197,7 @@ public sealed class UsageMonitor : IAsyncDisposable
             }
             lock (_lock)
             {
-                if (rt.InFlight != null) continue;
+                if (rt.SuspendCount > 0 || rt.InFlight != null) continue;
                 if (manual && now - rt.LastStartUtc < ManualMinGap) continue;
             }
             started |= StartRefresh(rt, now);
@@ -261,9 +270,16 @@ public sealed class UsageMonitor : IAsyncDisposable
     bool StartRefresh(Runtime rt, DateTimeOffset now, bool localOnly = false, bool remoteRecheck = false)
     {
         long seq;
+        CancellationTokenSource reqCts;
         lock (_lock)
         {
             if (_cts.IsCancellationRequested) return false;
+            if (rt.SuspendCount > 0)
+            {
+                rt.PendingLocalRefresh |= localOnly;
+                rt.PendingRemoteRecheck |= remoteRecheck;
+                return false;
+            }
             if (rt.InFlight != null) { rt.PendingLocalRefresh |= localOnly; rt.PendingRemoteRecheck |= remoteRecheck; return false; }
             if (!localOnly)
             {
@@ -278,25 +294,41 @@ public sealed class UsageMonitor : IAsyncDisposable
                 rt.NextDueUtc = now + IntervalFor(rt); // 실패 시 아래에서 백오프로 덮어쓴다.
             }
             seq = rt.State.BeginRequest();
-            rt.InFlight = Task.Run(() => RunAsync(rt, seq, localOnly));
+            reqCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            rt.RequestCts = reqCts;
+            rt.InFlight = Task.Run(() => RunAsync(rt, seq, localOnly, reqCts));
         }
         Changed?.Invoke(rt.Collector.Provider);
         return true;
     }
 
-    async Task RunAsync(Runtime rt, long seq, bool localOnly)
+    async Task RunAsync(Runtime rt, long seq, bool localOnly, CancellationTokenSource reqCts)
     {
         CollectResult result;
+        var cancelledBySuspend = false;
         try
         {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-            cts.CancelAfter(RequestTimeout);
-            result = await (localOnly && rt.Collector is ClaudeCollector claude
-                ? claude.CollectLocalAsync(cts.Token) : rt.Collector.CollectAsync(cts.Token)).ConfigureAwait(false);
+            using (reqCts)
+            {
+                reqCts.CancelAfter(RequestTimeout);
+                result = await (localOnly && rt.Collector is ClaudeCollector claude
+                    ? claude.CollectLocalAsync(reqCts.Token) : rt.Collector.CollectAsync(reqCts.Token)).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (_cts.IsCancellationRequested) { return; }
         catch (OperationCanceledException)
         {
+            lock (_lock) cancelledBySuspend = rt.SuspendCount > 0;
+            if (cancelledBySuspend)
+            {
+                lock (_lock)
+                {
+                    if (ReferenceEquals(rt.RequestCts, reqCts)) rt.RequestCts = null;
+                    rt.InFlight = null;
+                    rt.PendingLocalRefresh |= localOnly;
+                }
+                return;
+            }
             result = CollectResult.Fail(CollectErrorKind.Timeout, "응답이 늦어 이번 확인을 건너뛰었습니다.");
         }
         catch (Exception ex)
@@ -308,13 +340,16 @@ public sealed class UsageMonitor : IAsyncDisposable
         List<AlertEvent>? alerts = null;
         ProviderSnapshot snap;
         bool pendingLocal, pendingRemote;
+        bool suspended;
         lock (_lock)
         {
+            if (ReferenceEquals(rt.RequestCts, reqCts)) rt.RequestCts = null;
             rt.InFlight = null;
-            pendingLocal = rt.PendingLocalRefresh;
-            rt.PendingLocalRefresh = false;
-            pendingRemote = rt.PendingRemoteRecheck;
-            rt.PendingRemoteRecheck = false;
+            suspended = rt.SuspendCount > 0;
+            pendingLocal = !suspended && rt.PendingLocalRefresh;
+            if (!suspended) rt.PendingLocalRefresh = false;
+            pendingRemote = !suspended && rt.PendingRemoteRecheck;
+            if (!suspended) rt.PendingRemoteRecheck = false;
             var previous = rt.State.Current;
             var now = DateTimeOffset.UtcNow;
             if (localOnly && previous.RetryError == CollectErrorKind.RateLimited && previous.NextRetryUtc > now)
@@ -334,6 +369,7 @@ public sealed class UsageMonitor : IAsyncDisposable
         if (_persist) Persist();
         Changed?.Invoke(rt.Collector.Provider);
         if (alerts is { Count: > 0 }) Alerts?.Invoke(alerts);
+        if (suspended) return;
         // 원격 재확인은 상태줄 기록도 함께 읽으므로, 시작되면 대기 중인 로컬 재확인을 대신한다.
         if (pendingRemote && StartRefresh(rt, DateTimeOffset.UtcNow, remoteRecheck: true)) return;
         if (pendingLocal) OnSourceSignal(rt);
@@ -368,6 +404,97 @@ public sealed class UsageMonitor : IAsyncDisposable
             }
         }
         catch (Exception ex) { Log.Warn($"캐시 저장 실패: {ex.GetType().Name}"); }
+    }
+
+    /// <summary>
+    /// CLI 업데이트 중 파일 잠금·프로세스 충돌을 막기 위해 해당 제공자의 수집을 일시 중지하고
+    /// 진행 중인 수집·보조 프로세스(Codex app-server, Claude 토큰 연장)가 정리될 때까지 기다린다.
+    /// 반환된 핸들을 해제하면 보류된 신호와 함께 수집을 재개한다.
+    /// </summary>
+    public async Task<IAsyncDisposable> SuspendProviderAsync(ProviderId provider, CancellationToken ct = default)
+    {
+        Runtime? rt;
+        Task? inFlight;
+        CancellationTokenSource? reqCts;
+        lock (_lock)
+        {
+            if (!_rt.TryGetValue(provider, out rt)) return NoopAsyncDisposable.Instance;
+            rt.SuspendCount++;
+            inFlight = rt.InFlight;
+            reqCts = rt.RequestCts;
+        }
+        IAsyncDisposable? keeperSuspension = null;
+        try
+        {
+            if (inFlight != null)
+            {
+                try { await inFlight.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false); }
+                catch (TimeoutException)
+                {
+                    try { reqCts?.Cancel(); } catch { }
+                    try { await inFlight.WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false); }
+                    catch (TimeoutException) { }
+                }
+            }
+            if (rt.Collector is CodexCollector cc)
+                await cc.ForceReleaseAsync(ct).ConfigureAwait(false);
+            else if (rt.Collector is ClaudeCollector claude && claude.SuspendTokenKeeperAsync(ct) is { } suspendKeeper)
+                keeperSuspension = await suspendKeeper.ConfigureAwait(false);
+            return new ProviderSuspension(this, rt, keeperSuspension);
+        }
+        catch
+        {
+            if (keeperSuspension != null) { try { await keeperSuspension.DisposeAsync().ConfigureAwait(false); } catch { } }
+            ResumeProvider(rt);
+            throw;
+        }
+    }
+
+    void ResumeProvider(Runtime rt)
+    {
+        bool pendingRemote = false, pendingLocal = false;
+        var resumed = false;
+        lock (_lock)
+        {
+            if (rt.SuspendCount > 0) rt.SuspendCount--;
+            if (rt.SuspendCount == 0)
+            {
+                resumed = true;
+                pendingRemote = rt.PendingRemoteRecheck;
+                rt.PendingRemoteRecheck = false;
+                pendingLocal = rt.PendingLocalRefresh;
+                rt.PendingLocalRefresh = false;
+                if (rt.State.Current.NextRetryUtc is null)
+                    rt.NextDueUtc = DateTimeOffset.UtcNow;
+            }
+        }
+        if (!resumed || _cts.IsCancellationRequested || !Enabled(rt.Collector.Provider)) return;
+        if (rt.Collector is ClaudeCollector claude && claude.CheckForNewLogin())
+        {
+            StartRefresh(rt, DateTimeOffset.UtcNow, remoteRecheck: true);
+            return;
+        }
+        if (pendingRemote && StartRefresh(rt, DateTimeOffset.UtcNow, remoteRecheck: true)) return;
+        if (pendingLocal) OnSourceSignal(rt);
+    }
+
+    sealed class ProviderSuspension(UsageMonitor owner, Runtime rt, IAsyncDisposable? extra) : IAsyncDisposable
+    {
+        int _disposed;
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                if (extra != null) { try { await extra.DisposeAsync().ConfigureAwait(false); } catch { } }
+                owner.ResumeProvider(rt);
+            }
+        }
+    }
+
+    sealed class NoopAsyncDisposable : IAsyncDisposable
+    {
+        public static readonly NoopAsyncDisposable Instance = new();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     public async ValueTask DisposeAsync()

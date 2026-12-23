@@ -32,6 +32,16 @@
         <StackPanel>
           <RadioButton x:Name="NavOverview" Style="{StaticResource NavItem}" Tag="&#xE80F;" Content="개요" IsChecked="True" GroupName="nav" Checked="Nav_Checked" />
           <RadioButton x:Name="NavTokens" Style="{StaticResource NavItem}" Tag="&#xE9D2;" Content="토큰 통계" GroupName="nav" Checked="Nav_Checked" />
+          <RadioButton x:Name="NavUpdates" Style="{StaticResource NavItem}" Tag="&#xE898;" GroupName="nav" Checked="Nav_Checked" AutomationProperties.Name="업데이트">
+            <Grid>
+              <TextBlock Text="업데이트" VerticalAlignment="Center" />
+              <Border x:Name="NavUpdatesBadge" Background="{DynamicResource WarnBg}" CornerRadius="999" Padding="6,1" MinWidth="20"
+                      HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed">
+                <TextBlock x:Name="NavUpdatesBadgeText" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource WarnFg}"
+                           HorizontalAlignment="Center" Typography.NumeralAlignment="Tabular" />
+              </Border>
+            </Grid>
+          </RadioButton>
           <RadioButton x:Name="NavAlerts" Style="{StaticResource NavItem}" Tag="&#xEA8F;" Content="알림" GroupName="nav" Checked="Nav_Checked" />
           <RadioButton x:Name="NavSettings" Style="{StaticResource NavItem}" Tag="&#xE713;" Content="설정" GroupName="nav" Checked="Nav_Checked" />
         </StackPanel>
@@ -120,6 +130,7 @@
       </ScrollViewer>
 
       <v:TokenStatisticsView x:Name="TokensPage" Grid.Row="1" Visibility="Collapsed" />
+      <v:UpdatesView x:Name="UpdatesPage" Grid.Row="1" Visibility="Collapsed" />
 
       <!-- 알림 -->
       <ScrollViewer x:Name="AlertsPage" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Focusable="False">

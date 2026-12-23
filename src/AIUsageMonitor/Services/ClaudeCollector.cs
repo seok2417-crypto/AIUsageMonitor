@@ -353,6 +353,10 @@ public sealed class ClaudeCollector : IUsageCollector
         }
     }
 
+    /// <summary>CLI 업데이트 중 백그라운드 토큰 연장 세션을 일시 중지하고 진행 중인 세션이 끝날 때까지 대기한다.</summary>
+    internal Task<IAsyncDisposable>? SuspendTokenKeeperAsync(CancellationToken ct) =>
+        _keeper is ClaudeTokenKeeper tk ? tk.SuspendAsync(ct) : null;
+
     public ValueTask DisposeAsync()
     {
         _watcher?.Dispose();

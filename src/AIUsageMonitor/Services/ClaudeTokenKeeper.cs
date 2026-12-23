@@ -28,6 +28,7 @@ public sealed class ClaudeTokenKeeper : ITokenRefresher
     readonly Func<ClaudeLogin> _readLogin = ClaudeLogin.Read;
     readonly Func<string?, bool, CancellationToken, Task<Outcome>>? _runSession;
     DateTimeOffset _lastAttemptUtc = DateTimeOffset.MinValue;
+    int _suspended;
 
     public ClaudeTokenKeeper(JobObject job) => _job = job;
 
@@ -55,12 +56,39 @@ public sealed class ClaudeTokenKeeper : ITokenRefresher
 
     public static string? FindClaudeExe()
     {
-        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries))
+        foreach (var dir in CliUpdaterService.PathDirs())
         {
-            try { var p = Path.Combine(dir.Trim(), "claude.exe"); if (File.Exists(p)) return p; } catch { }
+            try { var p = Path.Combine(dir, "claude.exe"); if (File.Exists(p)) return p; } catch { }
         }
         var local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin", "claude.exe");
         return File.Exists(local) ? local : null;
+    }
+
+    /// <summary>CLI 업데이트 중 새 백그라운드 연장을 막고, 이미 실행 중인 세션이 끝날 때까지 기다린다.</summary>
+    public async Task<IAsyncDisposable> SuspendAsync(CancellationToken ct = default)
+    {
+        Interlocked.Increment(ref _suspended);
+        try
+        {
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            _gate.Release();
+            return new KeeperSuspension(this);
+        }
+        catch
+        {
+            Interlocked.Decrement(ref _suspended);
+            throw;
+        }
+    }
+
+    sealed class KeeperSuspension(ClaudeTokenKeeper owner) : IAsyncDisposable
+    {
+        int _disposed;
+        public ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0) Interlocked.Decrement(ref owner._suspended);
+            return ValueTask.CompletedTask;
+        }
     }
 
     public static DateTimeOffset? ReadExpiry() => ClaudeLogin.Read().AccessExpiresAt;
@@ -68,6 +96,7 @@ public sealed class ClaudeTokenKeeper : ITokenRefresher
     /// <summary>필요할 때만 백그라운드로 갱신 세션을 시작한다. 이미 실행 중이거나 최근에 시도했으면 아무것도 하지 않는다.</summary>
     public void EnsureFreshInBackground()
     {
+        if (Volatile.Read(ref _suspended) > 0) return;
         var now = _now();
         var login = _readLogin();
         var needsRefresh = !login.HasUsableAccess(now) || (login.AccessExpiresAt is DateTimeOffset e && e - now <= RefreshWindow);

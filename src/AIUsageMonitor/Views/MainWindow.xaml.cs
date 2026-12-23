@@ -27,6 +27,16 @@ public partial class MainWindow : Window
         _app = app;
         InitializeComponent();
         TokensPage.Configure(app.IsDevSimulation);
+        UpdatesPage.Configure(app.CliUpdater, app.IsDevSimulation);
+        if (app.CliUpdater != null)
+        {
+            app.CliUpdater.SnapshotChanged += OnCliUpdatesChanged;
+            UpdateNavUpdatesBadge(app.CliUpdater.Current.BadgeCount);
+        }
+        else if (app.IsDevSimulation)
+        {
+            UpdateNavUpdatesBadge(1);
+        }
         Cards.ItemsSource = app.Cards;
         Resets.ItemsSource = app.Resets;
         AlertHistoryList.ItemsSource = app.AlertHistoryView;
@@ -85,7 +95,7 @@ public partial class MainWindow : Window
 
     public void ShowPage(string page)
     {
-        (page switch { "tokens" => NavTokens, "alerts" => NavAlerts, "settings" => NavSettings, _ => NavOverview }).IsChecked = true;
+        (page switch { "tokens" => NavTokens, "updates" => NavUpdates, "alerts" => NavAlerts, "settings" => NavSettings, _ => NavOverview }).IsChecked = true;
     }
 
     void Nav_Checked(object sender, RoutedEventArgs e)
@@ -93,9 +103,20 @@ public partial class MainWindow : Window
         if (OverviewPage == null) return;
         OverviewPage.Visibility = NavOverview.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         TokensPage.Visibility = NavTokens.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        UpdatesPage.Visibility = NavUpdates.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         AlertsPage.Visibility = NavAlerts.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         SettingsPage.Visibility = NavSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (NavUpdates.IsChecked == true) UpdatesPage.OnShown();
         if (NavSettings.IsChecked == true) LoadSettingsToUi();
+    }
+
+    void OnCliUpdatesChanged(CliUpdateSnapshot snapshot) =>
+        Dispatcher.BeginInvoke(() => UpdateNavUpdatesBadge(snapshot.BadgeCount));
+
+    void UpdateNavUpdatesBadge(int count)
+    {
+        NavUpdatesBadgeText.Text = count > 9 ? "9+" : count.ToString();
+        NavUpdatesBadge.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     public void Render(DateTimeOffset now)
@@ -135,6 +156,7 @@ public partial class MainWindow : Window
     void RefreshCurrentPage()
     {
         if (NavTokens.IsChecked == true) _ = TokensPage.RefreshAsync();
+        else if (NavUpdates.IsChecked == true) _ = UpdatesPage.RefreshAsync();
         else _app.RefreshNow();
     }
 
@@ -167,6 +189,8 @@ public partial class MainWindow : Window
         else
         {
             TokensPage.Stop();
+            UpdatesPage.Stop();
+            if (_app.CliUpdater != null) _app.CliUpdater.SnapshotChanged -= OnCliUpdatesChanged;
             _claudeLogin?.Dispose();
         }
         base.OnClosing(e);

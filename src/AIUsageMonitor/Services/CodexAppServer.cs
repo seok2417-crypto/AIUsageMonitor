@@ -223,7 +223,12 @@ public sealed class CodexAppServer : IAsyncDisposable
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                 try { await _proc.WaitForExitAsync(cts.Token).ConfigureAwait(false); }
-                catch (OperationCanceledException) { _proc.Kill(entireProcessTree: true); }
+                catch (OperationCanceledException)
+                {
+                    _proc.Kill(entireProcessTree: true);
+                    using var killWait = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    try { await _proc.WaitForExitAsync(killWait.Token).ConfigureAwait(false); } catch { }
+                }
             }
         }
         catch { }
