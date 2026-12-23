@@ -205,7 +205,7 @@ public sealed class AntigravityCollector : IUsageCollector
         return true;
     }
 
-    static string? FindExecutable()
+    internal static string? FindExecutable()
     {
         foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries))
         {

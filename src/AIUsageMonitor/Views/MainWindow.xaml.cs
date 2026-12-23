@@ -194,27 +194,34 @@ public partial class MainWindow : Window
 
         var linked = ClaudeCollector.IsStatuslineLinked();
         var current = linked && ClaudeCollector.IsLinkPathCurrent();
-        ClaudeLinkState.Text = !linked ? "상태: 연동되지 않음"
-            : current ? "상태: 연동됨" : "상태: 연동됨 · 프로그램 위치나 연동 명령 형식이 바뀌어 다시 연동이 필요합니다";
-        ClaudeLinkButton.Content = linked && current ? "연동 상태 다시 적용" : linked ? "다시 연동하기" : "Claude 연동하기";
-        ClaudeUnlinkButton.IsEnabled = linked;
+        _loadingSettings = true;
+        ClaudeLinkToggle.IsChecked = linked;
+        _loadingSettings = false;
+        var needsRelink = linked && !current;
+        ClaudeLinkNotice.Text = needsRelink ? "프로그램 위치나 연동 명령 형식이 바뀌어 다시 연동이 필요합니다." : "";
+        ClaudeLinkNotice.Visibility = needsRelink ? Visibility.Visible : Visibility.Collapsed;
+        ClaudeRelinkButton.Visibility = needsRelink ? Visibility.Visible : Visibility.Collapsed;
         UpdateClaudeLogin();
 
         var codexExe = CodexLocator.Find();
-        CodexState.Text = codexExe == null ? "상태: Codex를 찾지 못했습니다" : "상태: Codex 감지됨";
+        CodexState.Text = codexExe == null ? "Codex · 설치를 찾지 못했습니다" : "Codex · 감지됨";
+        var agyExe = AntigravityCollector.FindExecutable();
+        AntigravityState.Text = agyExe == null ? "Antigravity · agy CLI를 찾지 못했습니다" : "Antigravity · 감지됨";
         AboutText.Text = $"AIUsageMonitor {typeof(App).Assembly.GetName().Version?.ToString(3)} · 데이터 폴더: {AppPaths.DataDir}\n" +
                          "모니터는 모델을 호출하지 않으며, 한도 구매나 초기화 크레딧 사용 같은 동작을 하지 않습니다.";
     }
 
     void UpdateClaudeLogin()
     {
+        var directOn = _app.Settings.ClaudeDirectQuery;
+        ClaudeDirectAvailability.Visibility = directOn ? Visibility.Visible : Visibility.Collapsed;
+        ClaudeLoginButton.Visibility = directOn ? Visibility.Visible : Visibility.Collapsed;
+        if (!directOn) return;
         var login = ClaudeLogin.Read();
         var now = DateTimeOffset.UtcNow;
         ClaudeDirectAvailability.Text = login.HasUsableAccess(now)
-            ? "Claude Code CLI 로그인 확인됨"
-            : login.CanRefresh(now) ? "Claude Code에서 토큰을 갱신할 수 있습니다." : ClaudeLogin.SignInMessage;
-        if (login.HasUsableAccess(now) && login.AccessExpiresAt is DateTimeOffset expiry)
-            ClaudeDirectAvailability.Text += $" · 액세스 토큰 만료 {Core.TimeText.ClockLabel(expiry, now, TimeZoneInfo.Local)}";
+            ? "Claude Code 로그인 연결됨"
+            : login.CanRefresh(now) ? "Claude Code 로그인 연결됨 · 필요 시 자동 갱신" : ClaudeLogin.SignInMessage;
     }
 
     void ClaudeLogin_Click(object sender, RoutedEventArgs e) => StartClaudeLogin();
@@ -259,6 +266,7 @@ public partial class MainWindow : Window
         _app.SaveSettings();
         _app.ApplyTheme();
         _app.RenderAll();
+        if (directChanged) UpdateClaudeLogin();
         if (directChanged || antigravityEnabled) _app.RefreshNow(force: true);
     }
 
@@ -277,6 +285,13 @@ public partial class MainWindow : Window
         _app.SaveSettings();
     }
 
+    void ClaudeLinkToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        if (ClaudeLinkToggle.IsChecked == true) DoClaudeLink();
+        else DoClaudeUnlink();
+    }
+
     void ClaudeLink_Click(object sender, RoutedEventArgs e) => DoClaudeLink();
 
     void DoClaudeLink()
@@ -287,7 +302,7 @@ public partial class MainWindow : Window
         _app.RefreshNow(force: true);
     }
 
-    void ClaudeUnlink_Click(object sender, RoutedEventArgs e)
+    void DoClaudeUnlink()
     {
         var r = ClaudeLinkService.Unlink();
         ShowLinkResult(r.message);
