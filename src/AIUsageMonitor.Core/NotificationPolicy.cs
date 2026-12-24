@@ -11,6 +11,8 @@ public sealed class WindowAlertState
     public DateTimeOffset? LastObservedAtUtc { get; set; }
     /// <summary>Highest threshold already announced in the current window cycle (0 = none).</summary>
     public int HighestFired { get; set; }
+    /// <summary>ResetsAtUtc of a cycle where a mid-cycle drop reset was already confirmed, preventing cross-source ping-pong alerts.</summary>
+    public DateTimeOffset? MidCycleResetResetsAt { get; set; }
     public DateTimeOffset UpdatedAtUtc { get; set; }
 }
 
@@ -43,7 +45,7 @@ public static class NotificationPolicy
         {
             if (w.UsedPercent is not double used) continue;
             var observed = w.ObservedAtUtc ?? snapshot.ObservedAtUtc ?? nowUtc;
-            if (nowUtc - observed > Freshness.For(snapshot.Source)) continue;
+            if (nowUtc - observed > Freshness.For(w.ObservationSource ?? snapshot.Source)) continue;
             var key = Key(snapshot.Provider, snapshot.Account?.Key, w.Id);
             if (state.Windows.TryGetValue(key, out var previous) && observed <= (previous.LastObservedAtUtc ?? previous.UpdatedAtUtc)) continue;
             var crossed = thresholds.Where(t => used >= t).DefaultIfEmpty(0).Max();
@@ -58,8 +60,13 @@ public static class NotificationPolicy
             }
             else
             {
-                if (IsResetConfirmed(st, used, w.ResetsAtUtc, observed))
+                var resetKind = ClassifyReset(st, used, w.ResetsAtUtc, observed);
+                if (resetKind != ResetConfirmation.None)
                 {
+                    if (resetKind == ResetConfirmation.CycleBoundary)
+                        st.MidCycleResetResetsAt = null;
+                    else
+                        st.MidCycleResetResetsAt = w.ResetsAtUtc ?? st.LastResetsAt;
                     if (st.HighestFired > 0 && settings.ResetAlerts)
                         events.Add(new AlertEvent(AlertKind.Reset, snapshot.Provider, w.Id, w.DisplayName, used, 0, false));
                     st.HighestFired = 0;
@@ -83,19 +90,31 @@ public static class NotificationPolicy
         return events;
     }
 
+    enum ResetConfirmation { None, CycleBoundary, MidCycleDrop }
+
+    static bool SameResetCycle(DateTimeOffset a, DateTimeOffset b) => (a - b).Duration() <= TimeSpan.FromMinutes(5);
+
     /// <summary>
     /// A later reset boundary identifies a new cycle even if usage is already higher.
-    /// Otherwise lower usage must confirm the elapsed boundary or a large drop.
+    /// Otherwise lower usage must confirm the elapsed boundary or a large drop (at most once per cycle to avoid ping-pong alerts).
     /// </summary>
-    public static bool IsResetConfirmed(WindowAlertState st, double used, DateTimeOffset? newReset, DateTimeOffset nowUtc)
+    public static bool IsResetConfirmed(WindowAlertState st, double used, DateTimeOffset? newReset, DateTimeOffset nowUtc) =>
+        ClassifyReset(st, used, newReset, nowUtc) != ResetConfirmation.None;
+
+    static ResetConfirmation ClassifyReset(WindowAlertState st, double used, DateTimeOffset? newReset, DateTimeOffset nowUtc)
     {
-        if (st.LastResetsAt is DateTimeOffset previousReset && newReset is DateTimeOffset nextReset && nextReset > previousReset + TimeSpan.FromMinutes(30)) return true;
-        if (st.LastUsed is not double last || used >= last - 0.5) return false;
+        if (st.LastResetsAt is DateTimeOffset previousReset && newReset is DateTimeOffset nextReset && nextReset > previousReset + TimeSpan.FromMinutes(30))
+            return ResetConfirmation.CycleBoundary;
+        if (st.LastUsed is not double last || used >= last - 0.5) return ResetConfirmation.None;
         if (st.LastResetsAt is DateTimeOffset oldReset)
         {
-            if (nowUtc >= oldReset - TimeSpan.FromMinutes(1)) return true;
-            if (newReset is DateTimeOffset nr && nr > oldReset + TimeSpan.FromMinutes(30)) return true;
+            if (nowUtc >= oldReset - TimeSpan.FromMinutes(1)) return ResetConfirmation.CycleBoundary;
+            if (newReset is DateTimeOffset nr && nr > oldReset + TimeSpan.FromMinutes(30)) return ResetConfirmation.CycleBoundary;
         }
-        return last - used >= 20;
+        if (last - used < 20) return ResetConfirmation.None;
+        var cycleReset = newReset ?? st.LastResetsAt;
+        if (cycleReset is DateTimeOffset cr && st.MidCycleResetResetsAt is DateTimeOffset prevMid && SameResetCycle(cr, prevMid))
+            return ResetConfirmation.None;
+        return ResetConfirmation.MidCycleDrop;
     }
 }

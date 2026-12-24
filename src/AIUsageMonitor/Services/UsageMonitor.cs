@@ -94,7 +94,11 @@ public sealed class UsageMonitor : IAsyncDisposable
             }
             _rt[c.Provider] = rt;
             c.DataMayHaveChanged += (_, _) => OnSourceSignal(rt);
-            if (c is ClaudeCollector claude) claude.RemoteRecheckRequested += (_, _) => OnRemoteRecheck(rt);
+            if (c is ClaudeCollector claude)
+            {
+                claude.RestoreDivergedCycles(cache.ClaudeDivergedCycles, DateTimeOffset.UtcNow);
+                claude.RemoteRecheckRequested += (_, _) => OnRemoteRecheck(rt);
+            }
         }
     }
 
@@ -391,14 +395,18 @@ public sealed class UsageMonitor : IAsyncDisposable
                 NotificationState ns;
                 lock (_lock)
                 {
+                    var nowUtc = DateTimeOffset.UtcNow;
+                    var diverged = _rt.TryGetValue(ProviderId.Claude, out var claudeRt) && claudeRt.Collector is ClaudeCollector cc
+                        ? cc.CopyDivergedCycles(nowUtc) : new List<ClaudeDivergedCycle>();
                     cache = new SnapshotCache
                     {
                         Snapshots = _rt.Values.Select(r => r.State.Current)
                             .Where(s => s.HasData || s.Provider == ProviderId.Claude && s.RetryError == CollectErrorKind.RateLimited)
                             .Select(s => s with { IsRefreshing = false }).ToList(),
                         QuotaObservations = _quotaForecast.Copy(),
+                        ClaudeDivergedCycles = diverged,
                     };
-                    ns = new NotificationState { Windows = new(_notifyState.Windows.ToDictionary(k => k.Key, v => new WindowAlertState { LastUsed = v.Value.LastUsed, LastResetsAt = v.Value.LastResetsAt, LastObservedAtUtc = v.Value.LastObservedAtUtc, HighestFired = v.Value.HighestFired, UpdatedAtUtc = v.Value.UpdatedAtUtc })) };
+                    ns = new NotificationState { Windows = new(_notifyState.Windows.ToDictionary(k => k.Key, v => new WindowAlertState { LastUsed = v.Value.LastUsed, LastResetsAt = v.Value.LastResetsAt, LastObservedAtUtc = v.Value.LastObservedAtUtc, HighestFired = v.Value.HighestFired, MidCycleResetResetsAt = v.Value.MidCycleResetResetsAt, UpdatedAtUtc = v.Value.UpdatedAtUtc })) };
                 }
                 save(cache, ns);
             }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -48,6 +49,16 @@ public sealed class ClaudeCollector : IUsageCollector
     readonly Func<ClaudeLogin> _readLogin = ClaudeLogin.Read;
     /// <summary>원격 백오프·인증 상태를 직접 조회 결과와 연장 완료(다른 스레드)가 함께 바꾸므로 묶어서 갱신한다.</summary>
     readonly object _remoteLock = new();
+    static readonly TimeSpan CycleTolerance = TimeSpan.FromMinutes(5);
+    static readonly TimeSpan ShortWindowDivergenceRecency = TimeSpan.FromMinutes(2);
+    static readonly TimeSpan WeeklyWindowDivergenceRecency = TimeSpan.FromMinutes(30);
+    const double DivergenceJumpThreshold = 20;
+    const double ConvergenceTolerance = 5;
+    /// <summary>
+    /// 같은 리셋 주기 안에서 공식 상태줄이 비공식 직접 조회보다 크게 낮게(예: 사용량 리셋권 적용) 보고된 구간을 기억한다.
+    /// 해당 주기가 끝나거나 직접 조회 값이 수렴할 때까지 비공식 직접 조회가 공식 상태줄 값을 높은 구값으로 덮어쓰지 않는다.
+    /// </summary>
+    readonly Dictionary<(string accountKey, string windowId), DateTimeOffset> _divergedDirectCycles = new();
     DateTimeOffset? _nextDirectRetryUtc;
     CollectResult? _lastDirectFailure;
     CollectResult? _lastDirectSuccess;
@@ -106,6 +117,31 @@ public sealed class ClaudeCollector : IUsageCollector
 
     /// <summary>원격 조회를 다시 해도 되는 시각(Retry-After·백오프). 연장 완료 재확인도 이 시각을 지킨다.</summary>
     internal DateTimeOffset? RemoteRetryUtc { get { lock (_remoteLock) return _nextDirectRetryUtc; } }
+
+    internal void RestoreDivergedCycles(IEnumerable<ClaudeDivergedCycle>? cycles, DateTimeOffset nowUtc)
+    {
+        if (cycles == null) return;
+        lock (_remoteLock)
+        {
+            foreach (var c in cycles)
+            {
+                if (c == null || string.IsNullOrEmpty(c.AccountKey) || string.IsNullOrEmpty(c.WindowId)) continue;
+                if (c.ResetsAtUtc <= nowUtc) continue;
+                _divergedDirectCycles[(c.AccountKey, c.WindowId)] = c.ResetsAtUtc;
+            }
+        }
+    }
+
+    internal List<ClaudeDivergedCycle> CopyDivergedCycles(DateTimeOffset nowUtc)
+    {
+        lock (_remoteLock)
+        {
+            return _divergedDirectCycles
+                .Where(kv => kv.Value > nowUtc)
+                .Select(kv => new ClaudeDivergedCycle(kv.Key.accountKey, kv.Key.windowId, kv.Value))
+                .ToList();
+        }
+    }
 
     // Manual refresh and the scheduler both check this before applying a retry deadline.
     internal bool CheckForNewLogin()
@@ -221,6 +257,9 @@ public sealed class ClaudeCollector : IUsageCollector
             _keeper?.EnsureFreshInBackground();
             var login = _readLogin();
             var direct = await (_directQuery?.Invoke(account, ct) ?? CollectDirectAsync(account, login, ct));
+            CollectResult? bridgeForReconcile = null;
+            if (direct.Success)
+                bridgeForReconcile = await Task.Run(Bridge, ct);
             lock (_remoteLock)
             {
                 // 조회 중에 연장이 끝났다면 이 인증 오류는 이전 토큰의 것일 수 있다: 백오프 없이 대기 중인 재확인에 맡긴다.
@@ -231,8 +270,11 @@ public sealed class ClaudeCollector : IUsageCollector
                     _directFailures = 0;
                     _nextDirectRetryUtc = null;
                     _lastDirectFailure = null;
-                    _lastDirectSuccess = direct;
-                    return direct;
+                    var resolved = bridgeForReconcile != null
+                        ? ReconcileDirectWithBridgeLocked(direct, bridgeForReconcile, account)
+                        : direct;
+                    _lastDirectSuccess = resolved;
+                    return resolved;
                 }
                 staleAuthFailure = renewedMeanwhile && direct.Error == CollectErrorKind.AuthRequired;
                 if (!staleAuthFailure) _nextDirectRetryUtc = _now() + Backoff.Next(++_directFailures, direct.RetryAfter);
@@ -281,6 +323,7 @@ public sealed class ClaudeCollector : IUsageCollector
         if (last == null) return bridge with { Message = remoteNote };
 
         static DateTimeOffset At(UsageWindow w, CollectResult r) => w.ObservedAtUtc ?? r.ObservedAtUtc ?? DateTimeOffset.MinValue;
+        RecordBridgeDivergenceLocked(last, bridge, key);
         var newer = bridge.Windows.Where(b => last.Windows.FirstOrDefault(d => d.Id == b.Id) is not { } d || At(b, bridge) > At(d, last)).ToList();
         if (newer.Count == 0) return failure ?? last with { NextRetryUtc = _nextDirectRetryUtc };
         var windows = last.Windows
@@ -288,6 +331,94 @@ public sealed class ClaudeCollector : IUsageCollector
             .Concat(newer.Where(b => last.Windows.All(d => d.Id != b.Id)))
             .ToList();
         return bridge with { Windows = windows, ObservedAtUtc = windows.Max(w => w.ObservedAtUtc), Message = remoteNote };
+    }
+
+    static bool SameCycle(DateTimeOffset? a, DateTimeOffset? b) =>
+        a is DateTimeOffset x && b is DateTimeOffset y && (x - y).Duration() <= CycleTolerance;
+
+    static string DivergeAccountKey(string? key) => string.IsNullOrEmpty(key) ? "-" : key;
+
+    void RecordBridgeDivergenceLocked(CollectResult lastDirect, CollectResult bridge, string? accountKey)
+    {
+        if (!bridge.Success) return;
+        static DateTimeOffset At(UsageWindow w, CollectResult r) => w.ObservedAtUtc ?? r.ObservedAtUtc ?? DateTimeOffset.MinValue;
+        var acc = DivergeAccountKey(accountKey ?? lastDirect.Account?.Key ?? bridge.Account?.Key);
+        foreach (var b in bridge.Windows)
+        {
+            if (b.UsedPercent is not double bUsed || b.ResetsAtUtc is not DateTimeOffset bReset) continue;
+            var d = lastDirect.Windows.FirstOrDefault(w => w.Id == b.Id);
+            if (d?.UsedPercent is not double dUsed || !SameCycle(d.ResetsAtUtc, bReset)) continue;
+            if (At(b, bridge) <= At(d, lastDirect)) continue;
+            if (dUsed - bUsed >= DivergenceJumpThreshold)
+                _divergedDirectCycles[(acc, b.Id)] = bReset;
+        }
+    }
+
+    CollectResult ReconcileDirectWithBridgeLocked(CollectResult direct, CollectResult bridge, AccountInfo? account)
+    {
+        if (!bridge.Success) return direct;
+        var directKey = account?.Key ?? direct.Account?.Key;
+        var bridgeKey = bridge.Account?.Key;
+        if (directKey != null && bridgeKey != null && directKey != bridgeKey) return direct;
+
+        static DateTimeOffset At(UsageWindow w, CollectResult r) => w.ObservedAtUtc ?? r.ObservedAtUtc ?? DateTimeOffset.MinValue;
+        var acc = DivergeAccountKey(directKey ?? bridgeKey);
+        var replaced = 0;
+        var merged = new List<UsageWindow>(direct.Windows.Count);
+
+        foreach (var d in direct.Windows)
+        {
+            var b = bridge.Windows.FirstOrDefault(w => w.Id == d.Id);
+            if (b == null || d.UsedPercent is not double dUsed || b.UsedPercent is not double bUsed ||
+                !SameCycle(d.ResetsAtUtc, b.ResetsAtUtc) || d.ResetsAtUtc is not DateTimeOffset resetAt)
+            {
+                if (d.ResetsAtUtc is DateTimeOffset dr && _divergedDirectCycles.TryGetValue((acc, d.Id), out var tracked) && !SameCycle(tracked, dr))
+                    _divergedDirectCycles.Remove((acc, d.Id));
+                merged.Add(d with { ObservationSource = direct.Source });
+                continue;
+            }
+
+            var cycleKey = (acc, d.Id);
+            var alreadyDiverged = _divergedDirectCycles.TryGetValue(cycleKey, out var divergedReset) && SameCycle(divergedReset, resetAt);
+            if (alreadyDiverged)
+            {
+                if (dUsed <= bUsed + ConvergenceTolerance)
+                {
+                    _divergedDirectCycles.Remove(cycleKey);
+                    merged.Add(d with { ObservationSource = direct.Source });
+                    continue;
+                }
+                merged.Add(b with { ObservedAtUtc = At(b, bridge), ObservationSource = SourceKind.ClaudeStatusline });
+                replaced++;
+                continue;
+            }
+
+            if (_divergedDirectCycles.ContainsKey(cycleKey))
+                _divergedDirectCycles.Remove(cycleKey);
+
+            // 재시작 직후 등 이전 직접 조회 기록이 없어도, 같은 주기에서 최근 공식 상태줄 값보다 비공식 직접 조회가
+            // 비정상적으로 크게 높으면(리셋권 미반영 등) 공식 상태줄 값을 우선하고 해당 주기를 기억한다.
+            var recencyLimit = (d.DurationMinutes ?? 0) >= 10080 ? WeeklyWindowDivergenceRecency : ShortWindowDivergenceRecency;
+            var age = At(d, direct) - At(b, bridge);
+            if (age <= recencyLimit && dUsed - bUsed >= DivergenceJumpThreshold)
+            {
+                _divergedDirectCycles[cycleKey] = resetAt;
+                merged.Add(b with { ObservedAtUtc = At(b, bridge), ObservationSource = SourceKind.ClaudeStatusline });
+                replaced++;
+                continue;
+            }
+
+            merged.Add(d with { ObservationSource = direct.Source });
+        }
+
+        if (replaced == 0) return direct;
+        var allReplaced = replaced == merged.Count;
+        return direct with
+        {
+            Source = allReplaced ? SourceKind.ClaudeStatusline : direct.Source,
+            Windows = merged,
+            ObservedAtUtc = allReplaced ? merged.Max(w => w.ObservedAtUtc) : direct.ObservedAtUtc,
+        };
     }
 
     internal void UpdateAuthentication(CollectResult result, bool refreshing)

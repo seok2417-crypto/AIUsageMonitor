@@ -30,10 +30,13 @@ public sealed class AppSettings
     };
 }
 
+public sealed record ClaudeDivergedCycle(string AccountKey, string WindowId, DateTimeOffset ResetsAtUtc);
+
 public sealed class SnapshotCache
 {
     public List<ProviderSnapshot> Snapshots { get; set; } = new();
     public List<QuotaSeries> QuotaObservations { get; set; } = new();
+    public List<ClaudeDivergedCycle> ClaudeDivergedCycles { get; set; } = new();
 }
 
 public sealed class AlertHistoryItem
