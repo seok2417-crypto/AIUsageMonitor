@@ -71,7 +71,11 @@ public partial class App : Application
             ? Enum.GetValues<ProviderId>().Select(p => new DevSimulationCollector(p, ArgValue("--dev-sim") ?? "normal")).ToArray()
             : [new CodexCollector(_job), _claudeCollector = new ClaudeCollector(() => Settings, new ClaudeTokenKeeper(_job)), new AntigravityCollector()];
         Monitor = new UsageMonitor(collectors, () => Settings, persist: !IsDevSimulation);
-        if (!IsDevSimulation) CliUpdater = new CliUpdaterService(_job, Monitor);
+        if (!IsDevSimulation)
+        {
+            CliUpdater = new CliUpdaterService(_job, Monitor);
+            CliUpdater.RestartRequested += () => Dispatcher.BeginInvoke(ExitApp);
+        }
         Monitor.Changed += _ => QueueRender();
         Monitor.Alerts += alerts => Dispatcher.BeginInvoke(() => ShowAlerts(alerts));
         if (_claudeCollector != null) _claudeCollector.AuthStateChanged += (_, _) => QueueRender();
@@ -120,6 +124,13 @@ public partial class App : Application
         if (ArgValue("--screenshot") is string dir) _ = new ScreenshotRunner(this, _main, _popup, dir).RunAsync();
         if (ArgValue("--dev-stress") is string rounds && int.TryParse(rounds, out var n)) _ = new StressRunner(this, _main, n).RunAsync();
         if (HasArg("--open-popup")) Dispatcher.BeginInvoke(async () => { await Task.Delay(2500); ShowPopupAtTrayCorner(); });
+
+        // 새 버전이 첫 화면까지 정상 시작된 뒤에만 이전 버전 백업을 지운다.
+        if (!IsDevSimulation)
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+            {
+                if (!IsExiting) _ = Task.Run(() => CliUpdaterService.CleanupSelfUpdateLeftovers(Environment.ProcessPath));
+            });
     }
 
     void OnPowerModeChanged(object? s, PowerModeChangedEventArgs e)
@@ -153,6 +164,8 @@ public partial class App : Application
         _themeApplied = true;
         IsDarkTheme = dark;
         var dict = new ResourceDictionary { Source = new Uri($"Themes/{(dark ? "Dark" : "Light")}.xaml", UriKind.Relative) };
+        foreach (var value in dict.Values)
+            if (value is Freezable { CanFreeze: true, IsFrozen: false } freezable) freezable.Freeze();
         Resources.MergedDictionaries[0] = dict;
         if (_main != null) NativeUi.ApplyWindowFrame(_main, dark);
     }
@@ -368,7 +381,10 @@ public partial class App : Application
         Log.Info("종료 요청");
         if (CliUpdater?.IsUpgrading == true)
         {
-            _tray?.ShowBalloon("CLI 업데이트 완료 후 종료합니다", "설치 손상을 막기 위해 진행 중인 업데이트가 끝날 때까지 기다립니다.", false);
+            if (CliUpdater.IsSelfUpgrading)
+                _tray?.ShowBalloon("앱 업데이트를 정리하고 종료합니다", "다운로드 중이면 취소하고, 교체 중이면 마친 뒤 종료합니다.", false);
+            else
+                _tray?.ShowBalloon("CLI 업데이트 완료 후 종료합니다", "설치 손상을 막기 위해 진행 중인 업데이트가 끝날 때까지 기다립니다.", false);
             await CliUpdater.ShutdownAsync(TimeSpan.FromMinutes(5));
         }
         else if (CliUpdater != null)

@@ -59,9 +59,22 @@ public sealed class ClaudeCollector : IUsageCollector
     /// 해당 주기가 끝나거나 직접 조회 값이 수렴할 때까지 비공식 직접 조회가 공식 상태줄 값을 높은 구값으로 덮어쓰지 않는다.
     /// </summary>
     readonly Dictionary<(string accountKey, string windowId), DateTimeOffset> _divergedDirectCycles = new();
+    /// <summary>
+    /// 같은 리셋 주기 안에서 오래 켜둔 구 Claude Code 세션이 상태줄 브리지에 리셋 전 높은 값을 덮어쓰는 구간을 기억한다.
+    /// 해당 주기가 끝나거나 직접 조회 값이 거부한 높은 값에 실제로 도달할 때까지, 거부한 값과 비슷한 상태줄 값을 쓰지 않는다.
+    /// 구세션과 새 세션이 번갈아 기록할 수 있으므로 정상 상태줄 값이 한 번 들어왔다고 지우지 않는다.
+    /// </summary>
+    readonly Dictionary<(string accountKey, string windowId), StatuslineDivergence> _divergedStatuslineCycles = new();
+    /// <param name="RejectedHigh">거부한 리셋 전 높은 값.</param>
+    /// <param name="Accepted">그 뒤 받아들인 상태줄 값. 직접 조회가 막혀도 점진적 증가를 따라가는 기준이다.</param>
+    readonly record struct StatuslineDivergence(DateTimeOffset ResetsAt, double RejectedHigh, double? Accepted);
+    /// <summary>불일치가 확인된 주기에서 직접 조회 값을 "최근"으로 보는 한도. 이보다 오래되면 급증만으로는 거부하지 않는다.</summary>
+    static readonly TimeSpan DirectBaselineFreshness = TimeSpan.FromMinutes(15);
     DateTimeOffset? _nextDirectRetryUtc;
     CollectResult? _lastDirectFailure;
     CollectResult? _lastDirectSuccess;
+    /// <summary>재시작 전에 저장한 마지막 직접 조회 값. 같은 계정이 확인되면 <see cref="_lastDirectSuccess"/>로 옮긴다.</summary>
+    CollectResult? _restoredDirect;
     int _directFailures;
     string? _failedCredential;
     /// <summary>쓸 수 있는 토큰으로 끝난 연장 횟수. 연장 전 토큰으로 받은 인증 오류를 가려내는 데 쓴다.</summary>
@@ -123,12 +136,32 @@ public sealed class ClaudeCollector : IUsageCollector
         if (cycles == null) return;
         lock (_remoteLock)
         {
+            var baseline = new List<UsageWindow>();
+            string? baselineKey = null;
             foreach (var c in cycles)
             {
                 if (c == null || string.IsNullOrEmpty(c.AccountKey) || string.IsNullOrEmpty(c.WindowId)) continue;
                 if (c.ResetsAtUtc <= nowUtc) continue;
-                _divergedDirectCycles[(c.AccountKey, c.WindowId)] = c.ResetsAtUtc;
+                var key = (c.AccountKey, c.WindowId);
+                switch (c.Kind)
+                {
+                    case ClaudeCycleKind.Direct:
+                        _divergedDirectCycles[key] = c.ResetsAtUtc;
+                        break;
+                    case ClaudeCycleKind.Statusline when c.RejectedHighPercent is double high:
+                        _divergedStatuslineCycles[key] = new(c.ResetsAtUtc, high, c.AcceptedPercent);
+                        break;
+                    case ClaudeCycleKind.Baseline when c.ObservedAtUtc is DateTimeOffset at && at <= nowUtc && (baselineKey ??= c.AccountKey) == c.AccountKey:
+                        baseline.Add(new UsageWindow
+                        {
+                            Id = c.WindowId, DisplayName = ClaudeParsers.DisplayName(c.WindowId), DurationMinutes = ClaudeParsers.Duration(c.WindowId),
+                            UsedPercent = c.UsedPercent, ResetsAtUtc = c.ResetsAtUtc, ObservedAtUtc = at, ObservationSource = c.Source,
+                        });
+                        break;
+                }
             }
+            if (baseline.Count > 0)
+                _restoredDirect = CollectResult.Ok(SourceKind.ClaudeOAuthUsage, new AccountInfo { Key = baselineKey }, baseline, baseline.Max(w => w.ObservedAtUtc)!.Value);
         }
     }
 
@@ -136,10 +169,25 @@ public sealed class ClaudeCollector : IUsageCollector
     {
         lock (_remoteLock)
         {
-            return _divergedDirectCycles
+            var cycles = _divergedDirectCycles
                 .Where(kv => kv.Value > nowUtc)
                 .Select(kv => new ClaudeDivergedCycle(kv.Key.accountKey, kv.Key.windowId, kv.Value))
+                .Concat(_divergedStatuslineCycles
+                    .Where(kv => kv.Value.ResetsAt > nowUtc)
+                    .Select(kv => new ClaudeDivergedCycle(kv.Key.accountKey, kv.Key.windowId, kv.Value.ResetsAt)
+                    {
+                        Kind = ClaudeCycleKind.Statusline, RejectedHighPercent = kv.Value.RejectedHigh, AcceptedPercent = kv.Value.Accepted,
+                    }))
                 .ToList();
+            if ((_lastDirectSuccess ?? _restoredDirect) is { Account.Key: string account } last)
+                cycles.AddRange(last.Windows
+                    .Where(w => w.ResetsAtUtc > nowUtc && (w.ObservedAtUtc ?? last.ObservedAtUtc) != null)
+                    .Select(w => new ClaudeDivergedCycle(account, w.Id, w.ResetsAtUtc!.Value)
+                    {
+                        Kind = ClaudeCycleKind.Baseline, UsedPercent = w.UsedPercent,
+                        ObservedAtUtc = w.ObservedAtUtc ?? last.ObservedAtUtc, Source = w.ObservationSource ?? last.Source,
+                    }));
+            return cycles;
         }
     }
 
@@ -274,6 +322,7 @@ public sealed class ClaudeCollector : IUsageCollector
                         ? ReconcileDirectWithBridgeLocked(direct, bridgeForReconcile, account)
                         : direct;
                     _lastDirectSuccess = resolved;
+                    _restoredDirect = null;
                     return resolved;
                 }
                 staleAuthFailure = renewedMeanwhile && direct.Error == CollectErrorKind.AuthRequired;
@@ -293,6 +342,7 @@ public sealed class ClaudeCollector : IUsageCollector
             _nextDirectRetryUtc = null;
             _lastDirectFailure = null;
             _lastDirectSuccess = null;
+            _restoredDirect = null;
             _directFailures = 0;
         }
         return await Task.Run(Bridge, ct);
@@ -314,6 +364,12 @@ public sealed class ClaudeCollector : IUsageCollector
         var key = account?.Key ?? (bridge.Success ? bridge.Account?.Key : null);
         // 다른 계정의 직접 조회 값은 다시 쓰지 않는다.
         if (key != null && _lastDirectSuccess?.Account?.Key is string lastKey && lastKey != key) _lastDirectSuccess = null;
+        // 재시작 후 첫 직접 조회 전이거나 실패했다면, 저장해 둔 같은 계정의 마지막 값을 비교 기준으로 쓴다.
+        if (_lastDirectSuccess == null && key != null && _restoredDirect is { } restored)
+        {
+            if (restored.Account?.Key == key) _lastDirectSuccess = restored with { Account = account ?? bridge.Account ?? restored.Account };
+            _restoredDirect = null;
+        }
         var last = _lastDirectSuccess;
         var failure = _lastDirectFailure is { } f ? f with { Account = f.Account ?? account, NextRetryUtc = _nextDirectRetryUtc } : null;
         bridge = bridge with { NextRetryUtc = _nextDirectRetryUtc, RetryError = failure?.Error };
@@ -324,13 +380,70 @@ public sealed class ClaudeCollector : IUsageCollector
 
         static DateTimeOffset At(UsageWindow w, CollectResult r) => w.ObservedAtUtc ?? r.ObservedAtUtc ?? DateTimeOffset.MinValue;
         RecordBridgeDivergenceLocked(last, bridge, key);
-        var newer = bridge.Windows.Where(b => last.Windows.FirstOrDefault(d => d.Id == b.Id) is not { } d || At(b, bridge) > At(d, last)).ToList();
+        var acc = DivergeAccountKey(key ?? last.Account?.Key ?? bridge.Account?.Key);
+        var newer = bridge.Windows.Where(b =>
+        {
+            var d = last.Windows.FirstOrDefault(x => x.Id == b.Id);
+            if (d == null) return true;
+            if (At(b, bridge) <= At(d, last)) return false;
+            // 구 Claude Code 세션이 같은 주기에서 리셋 전 높은 값을 상태줄에 써넣은 경우 덮어쓰지 않는다.
+            if (ShouldRejectStaleHighBridgeLocked(acc, d, b, At(d, last), At(b, bridge))) return false;
+            return true;
+        }).ToList();
         if (newer.Count == 0) return failure ?? last with { NextRetryUtc = _nextDirectRetryUtc };
         var windows = last.Windows
-            .Select(d => newer.FirstOrDefault(b => b.Id == d.Id) ?? d with { ObservedAtUtc = At(d, last), ObservationSource = last.Source })
+            .Select(d => newer.FirstOrDefault(b => b.Id == d.Id) ?? d with { ObservedAtUtc = At(d, last), ObservationSource = d.ObservationSource ?? last.Source })
             .Concat(newer.Where(b => last.Windows.All(d => d.Id != b.Id)))
             .ToList();
         return bridge with { Windows = windows, ObservedAtUtc = windows.Max(w => w.ObservedAtUtc), Message = remoteNote };
+    }
+
+    bool ShouldRejectStaleHighBridgeLocked(string acc, UsageWindow directWin, UsageWindow bridgeWin, DateTimeOffset directAt, DateTimeOffset bridgeAt)
+    {
+        if (directWin.UsedPercent is not double dUsed || bridgeWin.UsedPercent is not double bUsed) return false;
+        if (!SameCycle(directWin.ResetsAtUtc, bridgeWin.ResetsAtUtc) || bridgeWin.ResetsAtUtc is not DateTimeOffset resetAt) return false;
+
+        var cycleKey = (acc, bridgeWin.Id);
+        var age = bridgeAt - directAt;
+        if (_divergedStatuslineCycles.TryGetValue(cycleKey, out var tracked))
+        {
+            if (SameCycle(tracked.ResetsAt, resetAt))
+            {
+                // 직접 조회나 이미 받아들인 상태줄 값에서 조금씩 늘어난 값은 정상 사용이다.
+                var known = Math.Max(dUsed, tracked.Accepted ?? dUsed);
+                var gradual = bUsed <= known + ConvergenceTolerance;
+                var resemblesRejected = Math.Abs(bUsed - tracked.RejectedHigh) <= ConvergenceTolerance;
+                var freshDirect = age <= DirectBaselineFreshness;
+                if (!gradual && (resemblesRejected || freshDirect && (bUsed > tracked.RejectedHigh || bUsed - dUsed >= DivergenceJumpThreshold)))
+                    return true;
+                _divergedStatuslineCycles[cycleKey] = tracked with { Accepted = bUsed };
+                return false;
+            }
+            _divergedStatuslineCycles.Remove(cycleKey);
+        }
+
+        var recencyLimit = (bridgeWin.DurationMinutes ?? 0) >= 10080 ? WeeklyWindowDivergenceRecency : ShortWindowDivergenceRecency;
+        if (age <= recencyLimit && bUsed - dUsed >= DivergenceJumpThreshold)
+        {
+            _divergedStatuslineCycles[cycleKey] = new(resetAt, bUsed, null);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 새 직접 조회와 상태줄을 비교해 상태줄 불일치 기록을 갱신한다. 직접 조회가 20%p 이상 낮으면(구 Claude Code 세션이 리셋 전 값을
+    /// 남긴 경우) 그 높은 값을 기억하고, 주기가 바뀌었거나 직접 조회가 거부한 값에 실제로 도달하면 지운다.
+    /// </summary>
+    void TrackStatuslineDivergenceLocked((string, string) cycleKey, DateTimeOffset resetAt, double dUsed, double bUsed)
+    {
+        StatuslineDivergence? tracked = _divergedStatuslineCycles.TryGetValue(cycleKey, out var t) && SameCycle(t.ResetsAt, resetAt) ? t : null;
+        if (bUsed - dUsed >= DivergenceJumpThreshold)
+            _divergedStatuslineCycles[cycleKey] = new(resetAt, Math.Max(bUsed, tracked?.RejectedHigh ?? bUsed), null);
+        else if (tracked is not { } current || dUsed >= current.RejectedHigh - ConvergenceTolerance)
+            _divergedStatuslineCycles.Remove(cycleKey);
+        else
+            _divergedStatuslineCycles[cycleKey] = current with { Accepted = null }; // 새 직접 조회 값이 다시 기준이 된다.
     }
 
     static bool SameCycle(DateTimeOffset? a, DateTimeOffset? b) =>
@@ -385,6 +498,8 @@ public sealed class ClaudeCollector : IUsageCollector
                 if (dUsed <= bUsed + ConvergenceTolerance)
                 {
                     _divergedDirectCycles.Remove(cycleKey);
+                    // 방향이 뒤집혀 상태줄이 크게 높아졌을 수 있다.
+                    TrackStatuslineDivergenceLocked(cycleKey, resetAt, dUsed, bUsed);
                     merged.Add(d with { ObservationSource = direct.Source });
                     continue;
                 }
@@ -407,6 +522,9 @@ public sealed class ClaudeCollector : IUsageCollector
                 replaced++;
                 continue;
             }
+
+            // 반대 방향: 직접 조회 값을 채택하고 상태줄 불일치를 기억해 다음 로컬 이벤트에서 높은 구값으로 되돌아가지 않게 한다.
+            TrackStatuslineDivergenceLocked(cycleKey, resetAt, dUsed, bUsed);
 
             merged.Add(d with { ObservationSource = direct.Source });
         }

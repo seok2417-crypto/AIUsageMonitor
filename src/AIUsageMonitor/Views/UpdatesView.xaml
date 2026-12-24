@@ -21,7 +21,7 @@
       </Grid>
 
       <Border x:Name="AdminBanner" Background="{DynamicResource WarnBg}" CornerRadius="10" Padding="14,10" Margin="0,0,0,14" Visibility="Collapsed">
-        <TextBlock Text="관리자 권한으로 실행 중입니다. 일반 권한으로 실행하거나 터미널에서 직접 업데이트해 주세요."
+        <TextBlock Text="관리자 권한 실행 중에는 CLI만 업데이트할 수 없습니다. 앱 업데이트는 가능합니다."
                    FontFamily="{StaticResource UiFont}" FontSize="12.5" Foreground="{DynamicResource WarnFg}" TextWrapping="Wrap" />
       </Border>
 
@@ -33,7 +33,7 @@
                 <StackPanel>
                   <Grid>
                     <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="132" />
+                      <ColumnDefinition Width="154" />
                       <ColumnDefinition Width="*" />
                       <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
@@ -45,6 +45,9 @@
                           <Style TargetType="Border">
                             <Setter Property="Background" Value="{DynamicResource CodexAccent}" />
                             <Style.Triggers>
+                              <DataTrigger Binding="{Binding IsSelfApp}" Value="True">
+                                <Setter Property="Background" Value="{DynamicResource BrandAiGradient}" />
+                              </DataTrigger>
                               <DataTrigger Binding="{Binding IsClaude}" Value="True">
                                 <Setter Property="Background" Value="{DynamicResource ClaudeAccent}" />
                               </DataTrigger>
@@ -55,7 +58,7 @@
                           </Style>
                         </Border.Style>
                       </Border>
-                      <TextBlock Text="{Binding Name}" Style="{StaticResource Text}" FontSize="15.5" FontWeight="Bold" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding Name}" Style="{StaticResource Text}" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
                     </StackPanel>
 
                     <!-- 현재 / 최신 버전 (좁은 폭에서도 잘리지 않게 WrapPanel 사용) -->
@@ -93,6 +96,9 @@
                               Tag="{Binding Tool}" Click="UpdateOne_Click"
                               Visibility="{Binding CanClickUpdate, Converter={StaticResource BoolToVis}}"
                               IsEnabled="{Binding IsButtonEnabled}" />
+                      <Button Style="{StaticResource SubtleButton}" Content="다운로드 열기" Padding="10,5" FontSize="12.5" Margin="10,0,0,0"
+                              Tag="{Binding DownloadPageUrl}" Click="OpenDownload_Click"
+                              Visibility="{Binding CanOpenDownload, Converter={StaticResource BoolToVis}}" />
                       <Button Style="{StaticResource SubtleButton}" Content="다시 시도" Padding="10,5" FontSize="12.5" Margin="10,0,0,0"
                               Click="Check_Click"
                               Visibility="{Binding CanRetry, Converter={StaticResource BoolToVis}}"
@@ -101,7 +107,8 @@
                   </Grid>
 
                   <!-- 진행 표시줄 (업데이트 중일 때만) -->
-                  <ProgressBar IsIndeterminate="True" Height="4" Margin="14,10,0,0" BorderThickness="0"
+                  <ProgressBar IsIndeterminate="{Binding IsProgressIndeterminate}" Minimum="0" Maximum="100" Value="{Binding ProgressValue, Mode=OneWay}"
+                               Height="4" Margin="14,10,0,0" BorderThickness="0"
                                Background="{DynamicResource Track}" Foreground="{DynamicResource CodexAccent}"
                                Visibility="{Binding IsUpdating, Converter={StaticResource BoolToVis}}" />
 

@@ -273,11 +273,11 @@ public class ViewModelTests
         card.Update(new ProviderSnapshot
         {
             Provider = ProviderId.Codex, Source = SourceKind.CodexAppServer, Status = SourceStatus.Failed, IsLastKnown = true,
-            Account = new AccountInfo { Email = "seok2417@gmail.com", Plan = "Plus" },
+            Account = new AccountInfo { Email = "user1234@example.com", Plan = "Plus" },
             Windows = new[] { new UsageWindow { Id = "w", DisplayName = "5시간 한도", UsedPercent = 10 } }, ObservedAtUtc = Now.AddMinutes(-20),
         }, Now, Seoul, false, false);
-        Assert.DoesNotContain("seok2417", card.AccountLine);
-        Assert.StartsWith("Plus · se", card.AccountLine);
+        Assert.DoesNotContain("user1234", card.AccountLine);
+        Assert.StartsWith("Plus · us", card.AccountLine);
         Assert.True(card.IsLastKnown);
         Assert.Contains("마지막 확인값", card.CheckedText);
         Assert.True(card.HasBanner);
@@ -469,7 +469,7 @@ public class StorageAndLinkTests
     [Fact]
     public void Email_masking()
     {
-        Assert.Equal("se••••••@gmail.com", Privacy.MaskEmail("seok2417@gmail.com"));
+        Assert.Equal("us••••••@example.com", Privacy.MaskEmail("user1234@example.com"));
         Assert.Equal("a•••@b.c", Privacy.MaskEmail("ab@b.c"));
         Assert.Equal("", Privacy.MaskEmail(null));
     }

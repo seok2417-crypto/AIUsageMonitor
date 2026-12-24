@@ -30,7 +30,29 @@ public sealed class AppSettings
     };
 }
 
-public sealed record ClaudeDivergedCycle(string AccountKey, string WindowId, DateTimeOffset ResetsAtUtc);
+public enum ClaudeCycleKind
+{
+    /// <summary>직접 조회가 상태줄보다 비정상적으로 높은 주기(이전 버전 파일의 기본값).</summary>
+    Direct,
+    /// <summary>상태줄이 직접 조회보다 비정상적으로 높은 주기.</summary>
+    Statusline,
+    /// <summary>불일치가 아니라 재시작 뒤 비교 기준으로 쓰는 마지막 직접 조회 값.</summary>
+    Baseline,
+}
+
+/// <summary>재시작 뒤에도 유지하는 Claude 한도 주기별 판단 근거. 추가 속성은 이전 버전 파일에 없을 수 있다.</summary>
+public sealed record ClaudeDivergedCycle(string AccountKey, string WindowId, DateTimeOffset ResetsAtUtc)
+{
+    public ClaudeCycleKind Kind { get; init; }
+    /// <summary>Statusline: 거부한 리셋 전 높은 값.</summary>
+    public double? RejectedHighPercent { get; init; }
+    /// <summary>Statusline: 거부하지 않고 받아들인 가장 최근 상태줄 값(점진적 증가의 기준).</summary>
+    public double? AcceptedPercent { get; init; }
+    /// <summary>Baseline: 마지막 값과 관측 정보.</summary>
+    public double? UsedPercent { get; init; }
+    public DateTimeOffset? ObservedAtUtc { get; init; }
+    public SourceKind? Source { get; init; }
+}
 
 public sealed class SnapshotCache
 {
@@ -131,7 +153,7 @@ public static class JsonStore
 
 public static class Privacy
 {
-    /// <summary>"seok2417@gmail.com" → "se•••••@gmail.com".</summary>
+    /// <summary>"user1234@example.com" → "us••••••@example.com".</summary>
     public static string MaskEmail(string? email)
     {
         if (string.IsNullOrWhiteSpace(email)) return "";

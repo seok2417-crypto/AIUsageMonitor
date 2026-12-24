@@ -1,5 +1,6 @@
 using System;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -12,8 +13,9 @@ namespace AIUsageMonitor.Views;
 
 public sealed class CliUpdateRowViewModel : Observable
 {
-    string _installed = "—", _latest = "—", _separator = "·", _statusText = "확인 대기", _detail = "";
-    bool _highlightLatest, _canClickUpdate, _isButtonEnabled, _canRetry, _isRetryEnabled, _isUpdating, _isError;
+    string _installed = "—", _latest = "—", _separator = "·", _statusText = "확인 대기", _detail = "", _downloadUrl = "";
+    bool _highlightLatest, _canClickUpdate, _isButtonEnabled, _canOpenDownload, _canRetry, _isRetryEnabled, _isUpdating, _isError, _isProgressIndeterminate = true;
+    double _progressValue;
     Tone _statusTone = Tone.Neutral;
 
     public CliUpdateRowViewModel(CliToolId tool, bool first)
@@ -26,6 +28,7 @@ public sealed class CliUpdateRowViewModel : Observable
     public CliToolId Tool { get; }
     public string Name { get; }
     public Thickness TopBorder { get; }
+    public bool IsSelfApp => Tool == CliToolId.AIUsageMonitor;
     public bool IsClaude => Tool == CliToolId.ClaudeCode;
     public bool IsAntigravity => Tool == CliToolId.Antigravity;
 
@@ -35,12 +38,16 @@ public sealed class CliUpdateRowViewModel : Observable
     public string StatusText { get => _statusText; private set => Set(ref _statusText, value); }
     public Tone StatusTone { get => _statusTone; private set => Set(ref _statusTone, value); }
     public string DetailText { get => _detail; private set => Set(ref _detail, value); }
+    public string DownloadPageUrl { get => _downloadUrl; private set => Set(ref _downloadUrl, value); }
     public bool HighlightLatest { get => _highlightLatest; private set => Set(ref _highlightLatest, value); }
     public bool CanClickUpdate { get => _canClickUpdate; private set => Set(ref _canClickUpdate, value); }
     public bool IsButtonEnabled { get => _isButtonEnabled; private set => Set(ref _isButtonEnabled, value); }
+    public bool CanOpenDownload { get => _canOpenDownload; private set => Set(ref _canOpenDownload, value); }
     public bool CanRetry { get => _canRetry; private set => Set(ref _canRetry, value); }
     public bool IsRetryEnabled { get => _isRetryEnabled; private set => Set(ref _isRetryEnabled, value); }
     public bool IsUpdating { get => _isUpdating; private set => Set(ref _isUpdating, value); }
+    public bool IsProgressIndeterminate { get => _isProgressIndeterminate; private set => Set(ref _isProgressIndeterminate, value); }
+    public double ProgressValue { get => _progressValue; private set => Set(ref _progressValue, value); }
     public bool IsError { get => _isError; private set => Set(ref _isError, value); }
 
     public void Apply(CliToolState state, bool isAdmin, bool isBusy)
@@ -51,10 +58,18 @@ public sealed class CliUpdateRowViewModel : Observable
         SeparatorText = showArrow ? "→" : "·";
         HighlightLatest = state.Status is CliUpdateStatus.Available or CliUpdateStatus.Updating;
         IsUpdating = state.Status == CliUpdateStatus.Updating;
+        IsProgressIndeterminate = state.ProgressPercent is null;
+        ProgressValue = state.ProgressPercent ?? 0;
         IsError = state.Status == CliUpdateStatus.Failed;
         DetailText = state.Detail ?? "";
-        CanClickUpdate = state.Status == CliUpdateStatus.Available && state.CanAutoUpgrade && !isAdmin;
+        DownloadPageUrl = state.DownloadPageUrl ?? "";
+
+        var adminBlocked = state.Tool != CliToolId.AIUsageMonitor && isAdmin;
+        CanClickUpdate = state.Status == CliUpdateStatus.Available && state.CanAutoUpgrade && !adminBlocked;
         IsButtonEnabled = CanClickUpdate && !isBusy;
+        CanOpenDownload = state.Tool == CliToolId.AIUsageMonitor &&
+            state.Status is CliUpdateStatus.ManualOnly or CliUpdateStatus.Failed &&
+            CliUpdateLogic.IsTrustedGitHubUrl(state.DownloadPageUrl);
         CanRetry = state.Status == CliUpdateStatus.Failed;
         IsRetryEnabled = CanRetry && !isBusy;
 
@@ -64,11 +79,12 @@ public sealed class CliUpdateRowViewModel : Observable
             CliUpdateStatus.Available => ("업데이트 가능", Tone.Warning),
             CliUpdateStatus.UpToDate => ("최신 버전 유지", Tone.Ok),
             CliUpdateStatus.HigherInstalled => ("상위 버전 유지", Tone.Ok),
-            CliUpdateStatus.Updating => ("업데이트 중…", Tone.Info),
+            CliUpdateStatus.Updating => (state.ProgressLabel ?? "업데이트 중…", Tone.Info),
             CliUpdateStatus.Updated => ("업데이트 완료", Tone.Ok),
             CliUpdateStatus.Missing => ("미설치", Tone.Neutral),
             CliUpdateStatus.ManualOnly => ("수동 업데이트", Tone.Neutral),
             CliUpdateStatus.Failed => ("실패", Tone.Critical),
+            CliUpdateStatus.NoRelease => ("릴리스 없음", Tone.Neutral),
             _ => ("확인 대기", Tone.Neutral),
         };
     }
@@ -78,7 +94,8 @@ public partial class UpdatesView : UserControl
 {
     readonly ObservableCollection<CliUpdateRowViewModel> _rows =
     [
-        new(CliToolId.Codex, first: true),
+        new(CliToolId.AIUsageMonitor, first: true),
+        new(CliToolId.Codex, first: false),
         new(CliToolId.ClaudeCode, first: false),
         new(CliToolId.Antigravity, first: false),
     ];
@@ -108,17 +125,23 @@ public partial class UpdatesView : UserControl
     }
 
     static readonly TimeSpan StaleCheckAge = TimeSpan.FromMinutes(30);
+    static readonly TimeSpan FailedRetryCooldown = TimeSpan.FromSeconds(60);
 
     public void OnShown()
     {
         if (_updater == null || _isDevSimulation) return;
-        var cur = _updater.Current;
-        if (cur.IsBusy) return;
-        var hasFailure = false;
-        foreach (var t in cur.Tools) if (t.Status == CliUpdateStatus.Failed) { hasFailure = true; break; }
-        var isStale = cur.CheckedAtUtc is null || DateTimeOffset.UtcNow - cur.CheckedAtUtc.Value > StaleCheckAge;
-        if (isStale || hasFailure)
+        if (ShouldAutoRefresh(_updater.Current, DateTimeOffset.UtcNow))
             _ = RefreshAsync();
+    }
+
+    /// <summary>탭을 열 때 다시 확인할지 정한다. 실패 상태라도 탭을 여닫을 때마다 GitHub API를 부르지 않게 간격을 둔다.</summary>
+    internal static bool ShouldAutoRefresh(CliUpdateSnapshot snapshot, DateTimeOffset now)
+    {
+        if (snapshot.IsBusy) return false;
+        if (snapshot.CheckedAtUtc is not { } checkedAt) return true;
+        var hasFailure = false;
+        foreach (var t in snapshot.Tools) if (t.Status == CliUpdateStatus.Failed) { hasFailure = true; break; }
+        return now - checkedAt > (hasFailure ? FailedRetryCooldown : StaleCheckAge);
     }
 
     public Task RefreshAsync()
@@ -157,10 +180,11 @@ public partial class UpdatesView : UserControl
         }
     }
 
-    static string FormatSummary(CliUpdateSummary s)
+    internal static string FormatSummary(CliUpdateSummary s)
     {
         var text = $"완료 {s.Done}  ·  최신 {s.UpToDate}  ·  상위 버전 {s.Higher}  ·  가능 {s.Available}";
         if (s.Manual > 0) text += $"  ·  수동 {s.Manual}";
+        if (s.NoRelease > 0) text += $"  ·  릴리스 없음 {s.NoRelease}";
         text += $"  ·  미설치 {s.Missing}  ·  실패 {s.Failed}";
         return text;
     }
@@ -187,15 +211,25 @@ public partial class UpdatesView : UserControl
             _ = _updater.UpgradeOneAsync(tool);
     }
 
+    void OpenDownload_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string url } && CliUpdateLogic.IsTrustedGitHubUrl(url))
+        {
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch { }
+        }
+    }
+
     static CliUpdateSnapshot DevSnapshot() => new()
     {
         CheckedAtUtc = DateTimeOffset.UtcNow,
-        Elapsed = TimeSpan.FromSeconds(1.5),
+        Elapsed = TimeSpan.FromSeconds(0.6),
         Tools =
         [
+            new CliToolState { Tool = CliToolId.AIUsageMonitor, InstalledVersion = new(1, 5, 0), LatestVersion = new(1, 5, 0), Status = CliUpdateStatus.UpToDate, CanAutoUpgrade = true },
             new CliToolState { Tool = CliToolId.Codex, InstalledVersion = new(0, 179, 0), LatestVersion = new(0, 180, 0), Status = CliUpdateStatus.Available, CanAutoUpgrade = true },
-            new CliToolState { Tool = CliToolId.ClaudeCode, InstalledVersion = new(2, 1, 357), LatestVersion = new(2, 1, 352), Status = CliUpdateStatus.HigherInstalled, CanAutoUpgrade = true },
-            new CliToolState { Tool = CliToolId.Antigravity, InstalledVersion = new(1, 6, 3), LatestVersion = new(1, 6, 3), Status = CliUpdateStatus.UpToDate, CanAutoUpgrade = true },
+            new CliToolState { Tool = CliToolId.ClaudeCode, InstalledVersion = new(2, 1, 358), LatestVersion = new(2, 1, 352), Status = CliUpdateStatus.HigherInstalled, CanAutoUpgrade = true },
+            new CliToolState { Tool = CliToolId.Antigravity, InstalledVersion = new(1, 6, 4), LatestVersion = new(1, 6, 4), Status = CliUpdateStatus.UpToDate, CanAutoUpgrade = true },
         ],
     };
 

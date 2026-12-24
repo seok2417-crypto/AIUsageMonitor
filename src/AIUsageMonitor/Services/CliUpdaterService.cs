@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -26,6 +28,11 @@ public sealed record CliToolState
     public bool CanAutoUpgrade { get; init; }
     public string? ExecutablePath { get; init; }
     public string? NpmPrefix { get; init; }
+    public int? ProgressPercent { get; init; }
+    public string? ProgressLabel { get; init; }
+    public string? DownloadPageUrl { get; init; }
+    internal AppReleaseInfo? AppRelease { get; init; }
+    internal string? AppExpectedSha256 { get; init; }
 }
 
 public sealed record CliUpdateSnapshot
@@ -36,13 +43,16 @@ public sealed record CliUpdateSnapshot
     public bool IsAdmin { get; init; }
     public bool IsBusy { get; init; }
     public int BadgeCount { get; init; }
-    public int UpgradeableCount => Tools.Count(t => t.Status == CliUpdateStatus.Available && t.CanAutoUpgrade && !IsAdmin);
+    /// <summary>탭 배지 숫자: 자동 업데이트 가능 항목 + 수동으로만 받을 수 있는 이 앱의 새 버전.</summary>
+    public int ActionableCount => UpgradeableCount + Tools.Count(t => t.Tool == CliToolId.AIUsageMonitor && t.Status == CliUpdateStatus.ManualOnly);
+    public int UpgradeableCount => Tools.Count(t => t.Status == CliUpdateStatus.Available && t.CanAutoUpgrade && (t.Tool == CliToolId.AIUsageMonitor || !IsAdmin));
     public CliUpdateSummary Summary => CliUpdateLogic.Summarize(Tools.Select(t => t.Status));
 
     public static CliUpdateSnapshot Initial(bool isAdmin) => new()
     {
         Tools =
         [
+            new CliToolState { Tool = CliToolId.AIUsageMonitor, InstalledVersion = CliUpdaterService.ReadCurrentAppVersion() },
             new CliToolState { Tool = CliToolId.Codex },
             new CliToolState { Tool = CliToolId.ClaudeCode },
             new CliToolState { Tool = CliToolId.Antigravity },
@@ -59,15 +69,26 @@ internal sealed record DetectedCliInstall(
 
 internal readonly record struct ProcessRunResult(int ExitCode, string Output, bool TimedOut);
 
+internal sealed record AppReleaseLookup(AppReleaseInfo? Release, string? ExpectedSha256, bool NotFound);
+
 /// <summary>
-/// Codex, Claude Code, Antigravity CLI의 버전을 확인하고 공식 배포처에서 안전하게 업데이트한다.
-/// 조회는 3개 도구를 병렬로 실행하며, 실제 업데이트는 사용자가 요청했을 때만 하나씩 수행한다.
+/// AIUsageMonitor 자체 및 Codex, Claude Code, Antigravity CLI의 버전을 확인하고 공식 배포처에서 안전하게 업데이트한다.
+/// 조회는 4개 대상을 병렬로 실행하며, 실제 업데이트는 사용자가 요청했을 때만 순서대로 수행한다.
 /// </summary>
 public sealed class CliUpdaterService : IDisposable
 {
+    public const string GitHubLatestReleaseApi = "https://api.github.com/repos/seok2417-crypto/AIUsageMonitor/releases/latest";
+    public const string GitHubReleasesPage = "https://github.com/seok2417-crypto/AIUsageMonitor/releases/latest";
+
     static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(15);
     static readonly TimeSpan UpgradeTimeout = TimeSpan.FromSeconds(300);
+    static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(5);
+    static readonly TimeSpan DownloadIdleTimeout = TimeSpan.FromSeconds(30);
     static readonly TimeSpan StaleTempAge = TimeSpan.FromHours(1);
+    const long MaxAppZipBytes = 250L * 1024 * 1024;
+    internal const long MaxAppExeBytes = 512L * 1024 * 1024;
+    const long MaxNoticesBytes = 4L * 1024 * 1024;
+    const string NoticesFileName = "THIRD_PARTY_NOTICES.md";
     static readonly Regex TempFolderNameRegex = new(@"^ai-update-[a-f0-9]{32}$", RegexOptions.Compiled);
 
     readonly JobObject? _job;
@@ -76,29 +97,57 @@ public sealed class CliUpdaterService : IDisposable
     readonly Func<CliToolId, string, CancellationToken, Task<CliSemVer>> _readVersion;
     readonly Func<CliToolId, CancellationToken, Task<CliSemVer>> _fetchLatest;
     readonly Func<CliToolState, string, CancellationToken, Task<ProcessRunResult>> _runUpgrade;
+    readonly Func<CancellationToken, Task<AppReleaseLookup>> _fetchAppRelease;
+    readonly Func<string, string, Action<int>, CancellationToken, Task> _downloadFile;
+    readonly Action<string, string> _moveFile;
+    readonly Func<ProcessStartInfo, bool> _startProcess;
     readonly Func<bool> _isAdmin;
     readonly Func<CliToolId, string, string>? _hashFile;
+    readonly Func<CliSemVer> _currentAppVersion;
+    readonly Func<string?> _currentAppExePath;
+    readonly Func<string, bool> _canWriteDir;
+    readonly Func<string, bool> _isSingleFileDeploy;
     readonly string _lockFilePath;
     readonly HttpClient _http;
+    readonly HttpClient _downloadHttp;
+    readonly TimeSpan _downloadTimeout = DownloadTimeout;
+    readonly TimeSpan _downloadIdleTimeout = DownloadIdleTimeout;
     readonly SemaphoreSlim _opGate = new(1, 1);
     readonly CancellationTokenSource _lifetimeCts = new();
     readonly object _stateLock = new();
     CliUpdateSnapshot _current;
     Task? _activeUpgrade;
     volatile bool _disposed;
+    /// <summary>새 버전을 띄워 재시작이 확정됨. 앱이 끝날 때까지 새 작업을 받지 않는다.</summary>
+    volatile bool _restarting;
+
+    // 새 프로세스 실행과 앱 종료 요청 중 먼저 온 쪽만 이기게 한다.
+    const int LaunchIdle = 0, LaunchCommitted = 1, LaunchBlocked = 2;
+    int _launchState;
 
     public CliUpdaterService(JobObject job, UsageMonitor monitor)
     {
         _job = job;
         _http = new HttpClient { Timeout = CheckTimeout, MaxResponseContentBufferSize = 1_048_576 };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("AIUsageMonitor/1.0");
+        _downloadHttp = new HttpClient { Timeout = Timeout.InfiniteTimeSpan }; // 제한 시간은 DownloadFileCoreAsync가 본문까지 관리한다
+        _downloadHttp.DefaultRequestHeaders.UserAgent.ParseAdd("AIUsageMonitor/1.0");
+
         _suspendProvider = (p, ct) => monitor.SuspendProviderAsync(p, ct);
         _detectInstall = DetectInstall;
         _readVersion = ReadInstalledVersionCoreAsync;
         _fetchLatest = FetchLatestCoreAsync;
         _runUpgrade = RunUpgradeCoreAsync;
+        _fetchAppRelease = FetchAppReleaseCoreAsync;
+        _downloadFile = DownloadFileCoreAsync;
+        _moveFile = File.Move;
+        _startProcess = StartProcessCore;
         _isAdmin = IsAdministrator;
         _hashFile = (_, path) => ComputeSha256(path);
+        _currentAppVersion = ReadCurrentAppVersion;
+        _currentAppExePath = () => AppPaths.ExePath;
+        _canWriteDir = CanWriteDirectory;
+        _isSingleFileDeploy = IsSingleFileAppExe;
         _lockFilePath = Path.Combine(AppPaths.DataDir, "cli-update.lock");
         _current = CliUpdateSnapshot.Initial(_isAdmin());
         _ = Task.Run(CleanupStaleTempDirs);
@@ -112,23 +161,56 @@ public sealed class CliUpdaterService : IDisposable
         Func<bool>? isAdmin = null,
         Func<ProviderId, CancellationToken, Task<IAsyncDisposable>>? suspendProvider = null,
         Func<CliToolId, string, string>? hashFile = null,
-        string? lockFilePath = null)
+        string? lockFilePath = null,
+        Func<CancellationToken, Task<AppReleaseLookup>>? fetchAppRelease = null,
+        Func<string, string, Action<int>, CancellationToken, Task>? downloadFile = null,
+        Action<string, string>? moveFile = null,
+        Func<ProcessStartInfo, bool>? startProcess = null,
+        Func<CliSemVer>? currentAppVersion = null,
+        Func<string?>? currentAppExePath = null,
+        Func<string, bool>? canWriteDir = null,
+        Func<string, bool>? isSingleFileDeploy = null,
+        HttpMessageHandler? httpHandler = null,
+        TimeSpan? downloadTimeout = null,
+        TimeSpan? downloadIdleTimeout = null)
     {
-        _http = new HttpClient { Timeout = CheckTimeout, MaxResponseContentBufferSize = 1_048_576 };
+        _http = new HttpClient(httpHandler ?? new HttpClientHandler(), disposeHandler: httpHandler == null) { Timeout = CheckTimeout, MaxResponseContentBufferSize = 1_048_576 };
+        _downloadHttp = new HttpClient(httpHandler ?? new HttpClientHandler(), disposeHandler: httpHandler == null) { Timeout = Timeout.InfiniteTimeSpan };
+        _downloadTimeout = downloadTimeout ?? DownloadTimeout;
+        _downloadIdleTimeout = downloadIdleTimeout ?? DownloadIdleTimeout;
         _detectInstall = detectInstall;
         _readVersion = readVersion;
         _fetchLatest = fetchLatest;
         _runUpgrade = runUpgrade;
+        _fetchAppRelease = fetchAppRelease ?? (httpHandler != null ? FetchAppReleaseCoreAsync : _ => Task.FromResult(new AppReleaseLookup(null, null, NotFound: true)));
+        _downloadFile = downloadFile ?? DownloadFileCoreAsync;
+        _moveFile = moveFile ?? File.Move;
+        _startProcess = startProcess ?? StartProcessCore;
         _isAdmin = isAdmin ?? (() => false);
         _suspendProvider = suspendProvider ?? ((_, _) => Task.FromResult<IAsyncDisposable>(NoopDisposable.Instance));
         _hashFile = hashFile;
+        _currentAppVersion = currentAppVersion ?? ReadCurrentAppVersion;
+        _currentAppExePath = currentAppExePath ?? (() => @"C:\Apps\AIUsageMonitor.exe");
+        _canWriteDir = canWriteDir ?? (_ => true);
+        _isSingleFileDeploy = isSingleFileDeploy ?? (_ => true);
         _lockFilePath = lockFilePath ?? Path.Combine(Path.GetTempPath(), $"ai-update-test-{Guid.NewGuid():N}.lock");
         _current = CliUpdateSnapshot.Initial(_isAdmin());
     }
 
     public CliUpdateSnapshot Current { get { lock (_stateLock) return _current; } }
     public bool IsUpgrading { get { lock (_stateLock) return _activeUpgrade is { IsCompleted: false }; } }
+    /// <summary>진행 중인 업데이트가 이 앱 자체의 것인지(CLI 업데이트와 종료 안내를 구분하는 데 쓴다).</summary>
+    public bool IsSelfUpgrading => IsUpgrading &&
+        Current.Tools.Any(t => t.Tool == CliToolId.AIUsageMonitor && t.Status == CliUpdateStatus.Updating);
     public event Action<CliUpdateSnapshot>? SnapshotChanged;
+    /// <summary>자체 업데이트가 완료되어 새 프로세스를 띄운 직후, 현재 앱을 정상 종료하도록 요청한다.</summary>
+    public event Action? RestartRequested;
+
+    public static CliSemVer ReadCurrentAppVersion()
+    {
+        var v = typeof(CliUpdaterService).Assembly.GetName().Version;
+        return v == null ? new CliSemVer(0, 0, 0) : new CliSemVer(v.Major, v.Minor, Math.Max(0, v.Build));
+    }
 
     public static bool IsAdministrator()
     {
@@ -167,13 +249,13 @@ public sealed class CliUpdaterService : IDisposable
                 IsBusy = busy,
                 Elapsed = elapsed ?? _current.Elapsed,
             };
-            next = recomputeBadge ? temp with { BadgeCount = temp.UpgradeableCount } : temp;
+            next = recomputeBadge ? temp with { BadgeCount = temp.ActionableCount } : temp;
             _current = next;
         }
         SnapshotChanged?.Invoke(next);
     }
 
-    /// <summary>3개 CLI의 설치 버전과 최신 안정판을 병렬로 확인한다(조회 전용, 항상 백그라운드 스레드에서 실행).</summary>
+    /// <summary>AIUsageMonitor와 3개 CLI의 설치 버전 및 최신 안정판을 병렬로 확인한다(조회 전용).</summary>
     public Task<CliUpdateSnapshot> CheckAllAsync(CancellationToken ct = default) =>
         Task.Run(() => CheckAllCoreAsync(ct), CancellationToken.None);
 
@@ -184,16 +266,16 @@ public sealed class CliUpdaterService : IDisposable
         var token = linked.Token;
         if (!await _opGate.WaitAsync(0, CancellationToken.None).ConfigureAwait(false))
             return Current;
+        if (_disposed || _restarting) { _opGate.Release(); return Current; }
 
         var sw = Stopwatch.StartNew();
         var isAdmin = _isAdmin();
         var previous = Current;
         try
         {
-            // 확인 중에는 이전 배지 숫자를 유지해 깜빡임을 막는다.
             Publish(new CliUpdateSnapshot
             {
-                Tools = previous.Tools.Select(t => t with { Status = CliUpdateStatus.Checking, Detail = null }).ToList(),
+                Tools = previous.Tools.Select(t => t with { Status = CliUpdateStatus.Checking, Detail = null, ProgressPercent = null, ProgressLabel = null }).ToList(),
                 IsAdmin = isAdmin,
                 IsBusy = true,
                 BadgeCount = previous.BadgeCount,
@@ -202,6 +284,7 @@ public sealed class CliUpdaterService : IDisposable
             });
 
             var results = await Task.WhenAll(
+                CheckAppSelfAsync(token),
                 CheckOneAsync(CliToolId.Codex, token),
                 CheckOneAsync(CliToolId.ClaudeCode, token),
                 CheckOneAsync(CliToolId.Antigravity, token)).ConfigureAwait(false);
@@ -215,7 +298,7 @@ public sealed class CliUpdaterService : IDisposable
                 IsAdmin = isAdmin,
                 IsBusy = false,
             };
-            next = next with { BadgeCount = next.UpgradeableCount };
+            next = next with { BadgeCount = next.ActionableCount };
             Publish(next);
             return next;
         }
@@ -235,32 +318,38 @@ public sealed class CliUpdaterService : IDisposable
         }
     }
 
-    /// <summary>지정한 도구 하나만 업데이트한다(항상 백그라운드 스레드에서 실행).</summary>
+    /// <summary>지정한 항목 하나만 업데이트한다(항상 백그라운드 스레드에서 실행).</summary>
     public Task<CliUpdateSnapshot> UpgradeOneAsync(CliToolId tool) =>
         Task.Run(() => UpgradeToolsCoreAsync([tool]), CancellationToken.None);
 
-    /// <summary>업데이트 가능한 모든 도구를 순서대로 업데이트한다(항상 백그라운드 스레드에서 실행).</summary>
+    /// <summary>업데이트 가능한 항목을 모두 업데이트한다. CLI를 먼저 끝내고, 이 앱 업데이트가 있으면 마지막에 교체 후 재시작한다.</summary>
     public Task<CliUpdateSnapshot> UpgradeAllAsync() =>
         Task.Run(() =>
         {
-            var targets = Current.Tools
-                .Where(t => t.Status == CliUpdateStatus.Available && t.CanAutoUpgrade)
+            var cur = Current;
+            var targets = cur.Tools
+                .Where(t => t.Status == CliUpdateStatus.Available && t.CanAutoUpgrade && (t.Tool == CliToolId.AIUsageMonitor || !cur.IsAdmin))
+                .OrderBy(t => t.Tool == CliToolId.AIUsageMonitor ? 1 : 0)
                 .Select(t => t.Tool)
                 .ToArray();
-            return targets.Length == 0 ? Task.FromResult(Current) : UpgradeToolsCoreAsync(targets);
+            return targets.Length == 0 ? Task.FromResult(cur) : UpgradeToolsCoreAsync(targets);
         }, CancellationToken.None);
 
-    /// <summary>앱 종료 시 조회 작업은 취소하고, 진행 중인 CLI 업그레이드는 설치가 깨지지 않도록 완료까지 기다린다.</summary>
+    /// <summary>
+    /// 앱 종료 시 조회와 자체 업데이트 다운로드는 취소하고, 진행 중인 CLI 업데이트나 실행 파일 교체는
+    /// 설치가 깨지지 않도록 완료까지 기다린다. 이후에는 새 버전을 자동으로 실행하지 않는다.
+    /// </summary>
     public async Task ShutdownAsync(TimeSpan maxWait)
     {
         _disposed = true;
+        Interlocked.CompareExchange(ref _launchState, LaunchBlocked, LaunchIdle);
         try { _lifetimeCts.Cancel(); } catch { }
         Task? active;
         lock (_stateLock) active = _activeUpgrade;
         if (active is { IsCompleted: false })
         {
             try { await active.WaitAsync(maxWait).ConfigureAwait(false); }
-            catch (TimeoutException) { Log.Warn("종료 대기 중 CLI 업데이트가 아직 완료되지 않았습니다."); }
+            catch (TimeoutException) { Log.Warn("종료 대기 중 업데이트가 아직 완료되지 않았습니다."); }
             catch { }
         }
     }
@@ -270,6 +359,7 @@ public sealed class CliUpdaterService : IDisposable
         if (_disposed || tools.Count == 0) return Current;
         if (!await _opGate.WaitAsync(0, CancellationToken.None).ConfigureAwait(false))
             return Current;
+        if (_disposed || _restarting) { _opGate.Release(); return Current; }
 
         var upgradeTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_stateLock) _activeUpgrade = upgradeTcs.Task;
@@ -277,11 +367,14 @@ public sealed class CliUpdaterService : IDisposable
         var sw = Stopwatch.StartNew();
         var isAdmin = _isAdmin();
         FileStream? lockFile = null;
+        var restartNeeded = false;
         try
         {
-            if (isAdmin)
+            var runnable = tools.Where(t => t == CliToolId.AIUsageMonitor || !isAdmin).ToList();
+            if (runnable.Count == 0)
             {
-                var adminSnap = Current with { IsAdmin = true, IsBusy = false, BadgeCount = 0 };
+                var adminSnap = Current with { IsAdmin = isAdmin, IsBusy = false };
+                adminSnap = adminSnap with { BadgeCount = adminSnap.ActionableCount };
                 Publish(adminSnap);
                 return adminSnap;
             }
@@ -289,28 +382,39 @@ public sealed class CliUpdaterService : IDisposable
             lockFile = TryAcquireLockFile(_lockFilePath);
             if (lockFile == null)
             {
-                foreach (var tool in tools)
+                foreach (var tool in runnable)
                     UpdateSingle(tool, t => t with { Status = CliUpdateStatus.Failed, Detail = "다른 업데이트 작업이 이미 실행 중입니다." }, isBusy: false, recomputeBadge: true);
                 return Current;
             }
 
-            Publish(Current with { IsBusy = true, IsAdmin = false });
+            Publish(Current with { IsBusy = true, IsAdmin = isAdmin });
 
-            foreach (var tool in tools)
+            foreach (var tool in runnable)
             {
+                if (_disposed) break; // 종료 요청 후에는 남은 항목을 새로 시작하지 않는다
                 var snap = Current.Tools.First(t => t.Tool == tool);
                 if (snap.Status != CliUpdateStatus.Available || !snap.CanAutoUpgrade ||
-                    snap.InstalledVersion is null || snap.LatestVersion is null || string.IsNullOrEmpty(snap.ExecutablePath))
+                    snap.InstalledVersion is null || snap.LatestVersion is null)
                     continue;
 
-                UpdateSingle(tool, t => t with { Status = CliUpdateStatus.Updating, Detail = null }, isBusy: true);
-                var updated = await ExecuteUpgradeAsync(snap).ConfigureAwait(false);
-                UpdateSingle(tool, _ => updated, isBusy: true, recomputeBadge: true);
+                UpdateSingle(tool, t => t with { Status = CliUpdateStatus.Updating, Detail = null, ProgressPercent = null, ProgressLabel = null }, isBusy: true);
+                if (tool == CliToolId.AIUsageMonitor)
+                {
+                    var (updated, restarted) = await ExecuteSelfUpgradeAsync(snap).ConfigureAwait(false);
+                    UpdateSingle(tool, _ => updated, isBusy: true, recomputeBadge: true);
+                    if (restarted) { restartNeeded = true; break; }
+                }
+                else
+                {
+                    if (string.IsNullOrEmpty(snap.ExecutablePath)) continue;
+                    var updated = await ExecuteCliUpgradeAsync(snap).ConfigureAwait(false);
+                    UpdateSingle(tool, _ => updated, isBusy: true, recomputeBadge: true);
+                }
             }
 
             sw.Stop();
             var done = Current with { IsBusy = false, Elapsed = sw.Elapsed, CheckedAtUtc = DateTimeOffset.UtcNow };
-            done = done with { BadgeCount = done.UpgradeableCount };
+            done = done with { BadgeCount = done.ActionableCount };
             Publish(done);
             return done;
         }
@@ -320,22 +424,483 @@ public sealed class CliUpdaterService : IDisposable
             {
                 try { lockFile.Dispose(); } catch { }
             }
-            // 예외가 나더라도 Updating 상태가 영구히 남지 않도록 정리한다.
             var stuck = Current;
             if (stuck.IsBusy || stuck.Tools.Any(t => t.Status == CliUpdateStatus.Updating))
             {
                 var fixedTools = stuck.Tools
                     .Select(t => t.Status == CliUpdateStatus.Updating
-                        ? t with { Status = CliUpdateStatus.Failed, Detail = t.Detail ?? "업데이트가 중단되었습니다." }
+                        ? t with { Status = CliUpdateStatus.Failed, Detail = t.Detail ?? "업데이트가 중단되었습니다.", ProgressPercent = null, ProgressLabel = null }
                         : t)
                     .ToList();
                 var recovered = stuck with { Tools = fixedTools, IsBusy = false, Elapsed = sw.Elapsed };
-                recovered = recovered with { BadgeCount = recovered.UpgradeableCount };
+                recovered = recovered with { BadgeCount = recovered.ActionableCount };
                 Publish(recovered);
             }
             upgradeTcs.TrySetResult();
             _opGate.Release();
+            if (restartNeeded) RestartRequested?.Invoke();
         }
+    }
+
+    async Task<CliToolState> CheckAppSelfAsync(CancellationToken ct)
+    {
+        var installed = _currentAppVersion();
+        var exePath = _currentAppExePath();
+        try
+        {
+            var lookup = await _fetchAppRelease(ct).ConfigureAwait(false);
+            if (lookup.NotFound || lookup.Release == null)
+            {
+                return new CliToolState
+                {
+                    Tool = CliToolId.AIUsageMonitor,
+                    InstalledVersion = installed,
+                    ExecutablePath = exePath,
+                    Status = CliUpdateStatus.NoRelease,
+                    DownloadPageUrl = GitHubReleasesPage,
+                };
+            }
+
+            var rel = lookup.Release;
+            var exeDir = string.IsNullOrEmpty(exePath) ? null : Path.GetDirectoryName(exePath);
+            var canAuto = false;
+            string? manualReason = null;
+
+            if (installed < rel.Version)
+            {
+                if (string.IsNullOrEmpty(rel.ZipDownloadUrl) || string.IsNullOrEmpty(lookup.ExpectedSha256))
+                {
+                    manualReason = "릴리스에 검증용 SHA-256이 없어 다운로드 페이지를 열어 주세요.";
+                }
+                else if (string.IsNullOrEmpty(exePath) || string.IsNullOrEmpty(exeDir) || !_isSingleFileDeploy(exePath))
+                {
+                    manualReason = "단일 실행 파일 배포본이 아니어서 수동으로 업데이트해 주세요.";
+                }
+                else if (!_canWriteDir(exeDir))
+                {
+                    manualReason = "현재 실행 폴더에 쓰기 권한이 없어 다운로드 페이지를 열어 주세요.";
+                }
+                else
+                {
+                    canAuto = true;
+                }
+            }
+
+            var status = CliUpdateLogic.EvaluateStatus(installed, rel.Version, canAuto);
+            return new CliToolState
+            {
+                Tool = CliToolId.AIUsageMonitor,
+                InstalledVersion = installed,
+                LatestVersion = rel.Version,
+                Status = status,
+                CanAutoUpgrade = canAuto,
+                ExecutablePath = exePath,
+                DownloadPageUrl = rel.HtmlUrl,
+                AppRelease = rel,
+                AppExpectedSha256 = lookup.ExpectedSha256,
+                Detail = status == CliUpdateStatus.ManualOnly ? manualReason : null,
+            };
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            Log.Warn($"AIUsageMonitor 자체 업데이트 확인 실패: {ex.Message}");
+            return new CliToolState
+            {
+                Tool = CliToolId.AIUsageMonitor,
+                InstalledVersion = installed,
+                ExecutablePath = exePath,
+                Status = CliUpdateStatus.Failed,
+                Detail = ShortError(ex.Message),
+                DownloadPageUrl = GitHubReleasesPage,
+            };
+        }
+    }
+
+    async Task<(CliToolState state, bool restarted)> ExecuteSelfUpgradeAsync(CliToolState item)
+    {
+        // 실행 파일 교체를 시작하기 전까지는 앱 종료 시 바로 취소할 수 있다.
+        var ct = _lifetimeCts.Token;
+        var tempRoot = Path.GetTempPath().TrimEnd('\\', '/');
+        DirectoryInfo? createdTemp = null;
+        string? exePath = null, newPath = null;
+        try
+        {
+            // 트레이에 오래 떠 있던 동안 릴리스가 바뀌었을 수 있으므로 설치 직전에 다시 조회한다.
+            item = await CheckAppSelfAsync(ct).ConfigureAwait(false);
+            if (item.Status != CliUpdateStatus.Available) return (item, false);
+
+            exePath = item.ExecutablePath;
+            var rel = item.AppRelease;
+            var expectedSha = item.AppExpectedSha256;
+            if (string.IsNullOrEmpty(exePath) || rel == null || string.IsNullOrEmpty(rel.ZipDownloadUrl) || string.IsNullOrEmpty(expectedSha))
+                throw new InvalidOperationException("업데이트 패키지 정보가 부족합니다.");
+            if (!CliUpdateLogic.IsTrustedGitHubUrl(rel.ZipDownloadUrl))
+                throw new InvalidOperationException("신뢰할 수 없는 다운로드 주소입니다.");
+
+            createdTemp = Directory.CreateDirectory(Path.Combine(tempRoot, "ai-update-" + Guid.NewGuid().ToString("N")));
+            var zipPath = Path.Combine(createdTemp.FullName, CliUpdateLogic.AppZipAssetName);
+
+            var lastReported = -1;
+            UpdateSingle(CliToolId.AIUsageMonitor, t => t with { LatestVersion = rel.Version, ProgressPercent = 0, ProgressLabel = "다운로드 중 0%" }, isBusy: true);
+            await _downloadFile(rel.ZipDownloadUrl, zipPath, pct =>
+            {
+                if (pct == lastReported) return;
+                lastReported = pct;
+                UpdateSingle(CliToolId.AIUsageMonitor, t => t with { ProgressPercent = pct, ProgressLabel = $"다운로드 중 {pct}%" }, isBusy: true);
+            }, ct).ConfigureAwait(false);
+
+            UpdateSingle(CliToolId.AIUsageMonitor, t => t with { ProgressPercent = 100, ProgressLabel = "SHA-256 검증 중…" }, isBusy: true);
+            newPath = $"{exePath}.new.{Guid.NewGuid():N}";
+            byte[]? notices;
+            await using (var zip = await OpenVerifiedZipAsync(zipPath, expectedSha, ct).ConfigureAwait(false))
+                notices = await ExtractNewExeAsync(zip, newPath, MaxAppExeBytes, ct).ConfigureAwait(false);
+            VerifyPeVersion(newPath, rel.Version);
+
+            ct.ThrowIfCancellationRequested();
+            UpdateSingle(CliToolId.AIUsageMonitor, t => t with { ProgressPercent = 100, ProgressLabel = "교체 후 재시작 중…" }, isBusy: true);
+            var restarted = SwapExeAndRestart(exePath, newPath);
+            UpdateNotices(exePath, notices);
+
+            Log.Info($"AIUsageMonitor 자체 업데이트 완료: {item.InstalledVersion} → {rel.Version} ({(restarted ? "재시작 요청" : "종료 중이라 재시작 안 함")})");
+            return (item with
+            {
+                InstalledVersion = rel.Version,
+                Status = CliUpdateStatus.Updated,
+                Detail = null,
+                ProgressPercent = null,
+                ProgressLabel = null,
+            }, restarted);
+        }
+        catch (Exception ex)
+        {
+            var cancelled = ex is OperationCanceledException && ct.IsCancellationRequested;
+            if (cancelled) Log.Info("앱 종료로 자체 업데이트를 취소했습니다.");
+            else Log.Warn($"AIUsageMonitor 자체 업데이트 실패: {ex.Message}");
+            return (item with
+            {
+                Status = CliUpdateStatus.Failed,
+                Detail = cancelled ? "앱 종료로 업데이트를 취소했습니다." : ShortError(ex.Message),
+                ProgressPercent = null,
+                ProgressLabel = null,
+            }, false);
+        }
+        finally
+        {
+            // 복구까지 실패해 실행 파일이 비어 있다면, 검증을 마친 새 파일이라도 남겨 둔다.
+            if (newPath != null && File.Exists(exePath)) TryDeletePendingExe(newPath);
+            CleanupTempDir(createdTemp, tempRoot);
+        }
+    }
+
+    async Task<AppReleaseLookup> FetchAppReleaseCoreAsync(CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, GitHubLatestReleaseApi);
+        req.Headers.Accept.ParseAdd("application/vnd.github+json");
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+            return new AppReleaseLookup(null, null, NotFound: true);
+        resp.EnsureSuccessStatusCode();
+        var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!CliUpdateLogic.TryParseGitHubRelease(json, out var rel) || rel == null)
+            throw new InvalidOperationException("GitHub 릴리스 정보를 해석할 수 없습니다.");
+        if (rel.Version <= _currentAppVersion())
+            return new AppReleaseLookup(rel, null, NotFound: false); // 받을 것이 없으면 해시도 필요 없다
+
+        string? sumsHash = null;
+        if (!string.IsNullOrEmpty(rel.Sha256AssetUrl))
+        {
+            using var shaResp = await _http.GetAsync(rel.Sha256AssetUrl, ct).ConfigureAwait(false);
+            EnsureTrustedFinalUrl(shaResp);
+            shaResp.EnsureSuccessStatusCode();
+            var shaText = await shaResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (!CliUpdateLogic.TryParseSha256Sums(shaText, CliUpdateLogic.AppZipAssetName, out sumsHash))
+                throw new InvalidOperationException("SHA256SUMS.txt에서 ZIP 해시를 찾지 못했습니다.");
+        }
+        if (!CliUpdateLogic.TryResolveExpectedSha256(rel.InlineSha256, sumsHash, out var expected))
+            throw new InvalidOperationException("GitHub digest와 SHA256SUMS.txt의 SHA-256이 서로 다릅니다.");
+        return new AppReleaseLookup(rel, expected, NotFound: false);
+    }
+
+    static void EnsureTrustedFinalUrl(HttpResponseMessage resp)
+    {
+        if (!CliUpdateLogic.IsTrustedGitHubUrl(resp.RequestMessage?.RequestUri?.AbsoluteUri))
+            throw new InvalidOperationException("리다이렉트된 다운로드 주소가 신뢰할 수 없습니다.");
+    }
+
+    /// <summary>전체 제한 시간과 무응답 제한 시간을 함께 걸어 내려받는다. 본문 전송이 멈춰도 끝없이 기다리지 않는다.</summary>
+    internal async Task DownloadFileCoreAsync(string url, string destinationPath, Action<int> onProgress, CancellationToken ct)
+    {
+        using var overall = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        overall.CancelAfter(_downloadTimeout);
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(overall.Token);
+        try
+        {
+            idle.CancelAfter(_downloadIdleTimeout);
+            using var resp = await _downloadHttp.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, idle.Token).ConfigureAwait(false);
+            EnsureTrustedFinalUrl(resp);
+            resp.EnsureSuccessStatusCode();
+
+            var total = resp.Content.Headers.ContentLength;
+            if (total is > MaxAppZipBytes)
+                throw new InvalidOperationException("다운로드 파일 크기가 허용 한도를 초과했습니다.");
+
+            await using var src = await resp.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
+            await using var dst = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+            var buf = new byte[81920];
+            long readTotal = 0;
+            while (true)
+            {
+                idle.CancelAfter(_downloadIdleTimeout); // 읽을 때마다 무응답 시간을 다시 잰다
+                var n = await src.ReadAsync(buf, idle.Token).ConfigureAwait(false);
+                if (n == 0) break;
+                readTotal += n;
+                if (readTotal > MaxAppZipBytes)
+                    throw new InvalidOperationException("다운로드 파일 크기가 허용 한도를 초과했습니다.");
+                await dst.WriteAsync(buf.AsMemory(0, n), overall.Token).ConfigureAwait(false);
+                if (total is > 0)
+                    onProgress((int)Math.Clamp(readTotal * 100 / total.Value, 0, 99));
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException(overall.IsCancellationRequested
+                ? "다운로드 제한 시간을 초과했습니다. 다시 시도해 주세요."
+                : "다운로드 응답이 멈춰 중단했습니다. 다시 시도해 주세요.");
+        }
+    }
+
+    /// <summary>ZIP을 쓰기·삭제 공유 없이 한 번만 열어 해시를 확인하고, 같은 핸들을 처음으로 되감아 돌려준다.</summary>
+    internal static async Task<FileStream> OpenVerifiedZipAsync(string zipPath, string expectedSha256, CancellationToken ct)
+    {
+        var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+        try
+        {
+            var actual = Convert.ToHexString(await SHA256.HashDataAsync(fs, ct).ConfigureAwait(false));
+            if (!string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("다운로드 파일의 SHA-256 해시가 일치하지 않아 업데이트를 취소했습니다.");
+            fs.Position = 0;
+            return fs;
+        }
+        catch
+        {
+            await fs.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// 검증된 ZIP 핸들에서 실행 파일을 실행 폴더의 새 파일로 바로 풀고 디스크에 기록한 뒤, 다시 읽어 내용이 같은지 확인한다.
+    /// 함께 들어 있는 고지 파일 내용을 돌려준다(없으면 null).
+    /// </summary>
+    internal static async Task<byte[]?> ExtractNewExeAsync(FileStream zip, string newExePath, long maxExeBytes, CancellationToken ct)
+    {
+        using var archive = new ZipArchive(zip, ZipArchiveMode.Read, leaveOpen: true);
+        var exes = archive.Entries.Where(e => string.Equals(e.FullName, CliUpdateLogic.AppExeName, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (exes.Count != 1)
+            throw new InvalidOperationException("ZIP 패키지에서 AIUsageMonitor.exe를 찾지 못했습니다.");
+
+        byte[] written;
+        await using (var dst = new FileStream(newExePath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+        {
+            written = await CopyEntryAsync(exes[0], dst, maxExeBytes, ct).ConfigureAwait(false);
+            await dst.FlushAsync(ct).ConfigureAwait(false);
+            dst.Flush(flushToDisk: true);
+        }
+        await using (var check = new FileStream(newExePath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true))
+        {
+            var onDisk = await SHA256.HashDataAsync(check, ct).ConfigureAwait(false);
+            if (!written.AsSpan().SequenceEqual(onDisk))
+                throw new IOException("새 실행 파일이 디스크에 올바르게 기록되지 않았습니다.");
+        }
+
+        var noticesEntry = archive.Entries.FirstOrDefault(e => string.Equals(e.FullName, NoticesFileName, StringComparison.OrdinalIgnoreCase));
+        if (noticesEntry == null || noticesEntry.Length > MaxNoticesBytes) return null;
+        using var ms = new MemoryStream();
+        await CopyEntryAsync(noticesEntry, ms, MaxNoticesBytes, ct).ConfigureAwait(false);
+        return ms.ToArray();
+    }
+
+    /// <summary>항목을 복사하고 SHA-256을 돌려준다. 헤더의 크기 표기와 실제로 풀린 크기 모두에 한도를 적용한다.</summary>
+    static async Task<byte[]> CopyEntryAsync(ZipArchiveEntry entry, Stream dst, long maxBytes, CancellationToken ct)
+    {
+        const string tooLarge = "압축을 푼 파일 크기가 허용 한도를 초과했습니다.";
+        if (entry.Length > maxBytes) throw new InvalidOperationException(tooLarge);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        await using var src = entry.Open();
+        var buf = new byte[81920];
+        long total = 0;
+        int n;
+        while ((n = await src.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+        {
+            total += n;
+            if (total > maxBytes) throw new InvalidOperationException(tooLarge);
+            hash.AppendData(buf, 0, n);
+            await dst.WriteAsync(buf.AsMemory(0, n), ct).ConfigureAwait(false);
+        }
+        return hash.GetHashAndReset();
+    }
+
+    /// <summary>
+    /// 실행 파일의 PE 버전이 목표 릴리스와 정확히 같은지 확인한다.
+    /// FileVersion 문자열은 "1.5.0.0"처럼 네 자리이므로 문자열 대신 숫자 필드를 비교한다.
+    /// </summary>
+    internal static void VerifyPeVersion(string path, CliSemVer expectedVersion)
+    {
+        var info = FileVersionInfo.GetVersionInfo(path);
+        if (string.IsNullOrEmpty(info.FileVersion))
+            throw new InvalidOperationException("새 실행 파일의 버전 정보를 읽을 수 없습니다.");
+        var actual = new CliSemVer(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart);
+        if (actual != expectedVersion)
+            throw new InvalidOperationException($"새 실행 파일 버전({actual})이 릴리스 버전({expectedVersion})과 다릅니다.");
+    }
+
+    /// <summary>
+    /// 같은 폴더 안에서 이름만 두 번 바꿔(exe → old, new → exe) 교체하고 새 버전을 실행한다. 어느 단계든 실패하면 이전 파일로 되돌린다.
+    /// 앱 종료가 먼저 요청되었으면 교체만 마치고 실행하지 않는다(false 반환).
+    /// </summary>
+    bool SwapExeAndRestart(string exePath, string newPath)
+    {
+        var backupPath = $"{exePath}.old.{Environment.ProcessId}.{Guid.NewGuid():N}";
+        // 실행 중인 exe도 같은 볼륨 안에서는 이름을 바꿀 수 있다(상태줄 브리지가 찰나 실행 중일 수 있어 짧게 재시도).
+        MoveWithRetry(exePath, backupPath, attempts: 6, delayMs: 250);
+
+        var newInPlace = false;
+        try
+        {
+            MoveWithRetry(newPath, exePath, attempts: 4, delayMs: 100);
+            newInPlace = true;
+            return LaunchNewVersion(exePath);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"실행 파일 교체 실패, 이전 버전으로 되돌립니다: {ex.Message}");
+            RollbackSwap(exePath, backupPath, newPath, newInPlace, ex);
+            throw;
+        }
+    }
+
+    void RollbackSwap(string exePath, string backupPath, string newPath, bool newInPlace, Exception cause)
+    {
+        try
+        {
+            if (newInPlace) MoveWithRetry(exePath, newPath, attempts: 6, delayMs: 250);
+            try { MoveWithRetry(backupPath, exePath, attempts: 6, delayMs: 250); }
+            catch when (newInPlace)
+            {
+                // 실행 파일이 아예 없는 것보다는 검증을 마친 새 파일이 있는 편이 낫다.
+                try { _moveFile(newPath, exePath); }
+                catch (Exception ex) { Log.Error("새 실행 파일 재배치 실패", ex); }
+                throw;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"자체 업데이트 복구 실패 (백업: {backupPath})", ex);
+            throw new InvalidOperationException(File.Exists(exePath)
+                ? $"업데이트와 이전 버전 복구에 모두 실패했습니다. 다운로드 페이지에서 다시 받아 주세요. ({cause.Message})"
+                : $"업데이트와 복구에 모두 실패했습니다. 실행 폴더의 {Path.GetFileName(backupPath)} 이름을 {CliUpdateLogic.AppExeName}로 바꿔 주세요.", ex);
+        }
+    }
+
+    void MoveWithRetry(string from, string to, int attempts, int delayMs)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try { _moveFile(from, to); return; }
+            catch (Exception ex) when (attempt < attempts && ex is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(delayMs);
+            }
+        }
+    }
+
+    bool LaunchNewVersion(string exePath)
+    {
+        if (Interlocked.CompareExchange(ref _launchState, LaunchCommitted, LaunchIdle) != LaunchIdle) return false;
+        try
+        {
+            var started = _startProcess(new ProcessStartInfo(exePath)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = Path.GetDirectoryName(exePath),
+                Arguments = $"--wait-pid {Environment.ProcessId}",
+            });
+            if (!started) throw new IOException("프로세스가 시작되지 않았습니다.");
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Exchange(ref _launchState, _disposed ? LaunchBlocked : LaunchIdle);
+            throw new InvalidOperationException($"새 버전을 실행하지 못해 업데이트를 취소했습니다: {ex.Message}", ex);
+        }
+        _restarting = true;
+        return true;
+    }
+
+    static bool StartProcessCore(ProcessStartInfo psi)
+    {
+        using var proc = Process.Start(psi);
+        return proc != null;
+    }
+
+    static void UpdateNotices(string exePath, byte[]? notices)
+    {
+        if (notices == null) return;
+        try
+        {
+            var target = Path.Combine(Path.GetDirectoryName(exePath)!, NoticesFileName);
+            if (File.Exists(target)) File.WriteAllBytes(target, notices);
+        }
+        catch (Exception ex) { Log.Warn($"고지 파일 갱신 실패: {ex.GetType().Name}"); }
+    }
+
+    static void TryDeletePendingExe(string path)
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try { File.Delete(path); return; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 2) Log.Warn($"임시 실행 파일 정리 실패: {ex.GetType().Name}");
+                else Thread.Sleep(100);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 이전 자체 업데이트가 남긴 백업(.old)과 중단된 임시 파일(.new)을 지운다.
+    /// 새 버전이 정상 시작된 뒤에만 호출해야 한다. 그 전에 지우면 시작 실패 시 되돌릴 파일이 없다.
+    /// </summary>
+    internal static void CleanupSelfUpdateLeftovers(string? exePath)
+    {
+        try
+        {
+            if (!string.Equals(Path.GetFileName(exePath), CliUpdateLogic.AppExeName, StringComparison.OrdinalIgnoreCase)) return;
+            var pendingCutoff = DateTime.UtcNow - StaleTempAge;
+            foreach (var info in new DirectoryInfo(Path.GetDirectoryName(exePath)!).EnumerateFiles(CliUpdateLogic.AppExeName + ".*"))
+            {
+                try
+                {
+                    var removable = CliUpdateLogic.IsRemovableBackupFile(CliToolId.AIUsageMonitor, info.Name) ||
+                                    (CliUpdateLogic.IsPendingAppFile(info.Name) && info.LastWriteTimeUtc < pendingCutoff);
+                    if (!removable || info.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                    info.Delete();
+                }
+                catch (Exception ex) { Log.Warn($"이전 업데이트 파일 정리 실패 ({info.Name}): {ex.GetType().Name}"); }
+            }
+        }
+        catch (Exception ex) { Log.Warn($"이전 업데이트 파일 정리 실패: {ex.GetType().Name}"); }
+    }
+
+
+    static bool IsSingleFileAppExe(string exePath)
+    {
+        if (!string.Equals(Path.GetFileName(exePath), "AIUsageMonitor.exe", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var dir = Path.GetDirectoryName(exePath);
+        if (string.IsNullOrEmpty(dir)) return false;
+        // 개발 빌드(bin\Debug, bin\Release)에는 AIUsageMonitor.dll이 함께 존재하므로 단일 파일 배포본으로 보지 않는다.
+        return !File.Exists(Path.Combine(dir, "AIUsageMonitor.dll"));
     }
 
     static FileStream? TryAcquireLockFile(string path)
@@ -360,7 +925,6 @@ public sealed class CliUpdaterService : IDisposable
             return new CliToolState { Tool = tool, Status = CliUpdateStatus.Failed, Detail = ShortError(ex.Message) };
         }
 
-        // 두 작업을 병렬로 시작하되 예외가 관찰되지 않고 새지 않도록 각각 안전하게 처리한다.
         var latestTask = TryFetchLatestAsync(tool, ct);
 
         if (detected.ExePath == null)
@@ -423,7 +987,7 @@ public sealed class CliUpdaterService : IDisposable
                 canAuto = false;
                 manualReason = "npm 전역 설치 정보와 일치하지 않아 수동으로 업데이트해 주세요.";
             }
-            else if (!CanWriteDirectory(detected.NpmPrefix))
+            else if (!_canWriteDir(detected.NpmPrefix))
             {
                 canAuto = false;
                 manualReason = $"설치 폴더 쓰기 권한이 없어 관리자 터미널에서 npm install -g @openai/codex@{latest}를 실행해 주세요.";
@@ -456,7 +1020,7 @@ public sealed class CliUpdaterService : IDisposable
         try { await task.ConfigureAwait(false); } catch { }
     }
 
-    async Task<CliToolState> ExecuteUpgradeAsync(CliToolState item)
+    async Task<CliToolState> ExecuteCliUpgradeAsync(CliToolState item)
     {
         var tool = item.Tool;
         var exe = item.ExecutablePath!;
@@ -479,10 +1043,10 @@ public sealed class CliUpdaterService : IDisposable
                 hashBefore = _hashFile(tool, exe);
             }
 
-            suspension = await _suspendProvider(CliUpdateLogic.ToProvider(tool), CancellationToken.None).ConfigureAwait(false);
+            if (CliUpdateLogic.ToProvider(tool) is ProviderId pid)
+                suspension = await _suspendProvider(pid, CancellationToken.None).ConfigureAwait(false);
             createdTemp = Directory.CreateDirectory(tempPath);
 
-            // 업데이트 직전에 설치 버전과 최신 안정판을 다시 확인한다.
             var verifiedBefore = await _readVersion(tool, exe, CancellationToken.None).ConfigureAwait(false);
             var targetLatest = latest;
             try { targetLatest = await _fetchLatest(tool, CancellationToken.None).ConfigureAwait(false); } catch { }
@@ -511,7 +1075,6 @@ public sealed class CliUpdaterService : IDisposable
 
             var run = await _runUpgrade(item, tempPath, CancellationToken.None).ConfigureAwait(false);
 
-            // 출력 파이프 대기나 비정상 종료 코드가 있더라도 실제 설치 버전을 다시 읽어 성공 여부를 최종 판정한다.
             CliSemVer? after = null;
             string? verifyErr = null;
             try { after = await _readVersion(tool, exe, CancellationToken.None).ConfigureAwait(false); }
@@ -892,8 +1455,7 @@ public sealed class CliUpdaterService : IDisposable
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            if (bindToJob) TryKillTree(proc);
-            else TryKillTree(proc);
+            TryKillTree(proc);
             return new ProcessRunResult(-1, (stdoutBuf.Snapshot() + " " + stderrBuf.Snapshot()).Trim(), TimedOut: true);
         }
         catch
@@ -902,7 +1464,6 @@ public sealed class CliUpdaterService : IDisposable
             throw;
         }
 
-        // 자식 프로세스가 출력 파이프를 물려받아 EOF가 지연되더라도 성공을 실패로 오판하지 않고 그때까지 읽은 출력을 쓴다.
         try { await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false); }
         catch (TimeoutException) { }
         catch { }
@@ -1023,7 +1584,9 @@ public sealed class CliUpdaterService : IDisposable
     public void Dispose()
     {
         _disposed = true;
+        Interlocked.CompareExchange(ref _launchState, LaunchBlocked, LaunchIdle);
         try { _lifetimeCts.Cancel(); } catch { }
         _http.Dispose();
+        _downloadHttp.Dispose();
     }
 }

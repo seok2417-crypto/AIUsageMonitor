@@ -163,7 +163,7 @@
                     </Grid.RowDefinitions>
                     <TextBlock Text="{Binding Label}" ToolTip="{Binding Label}" Style="{StaticResource Text}" TextTrimming="CharacterEllipsis" />
                     <TextBlock Grid.Column="1" Text="{Binding Detail}" ToolTip="{Binding Exact}" Style="{StaticResource Secondary}" Margin="12,0,0,0" />
-                    <ProgressBar Grid.Row="1" Grid.ColumnSpan="2" Height="5" Value="{Binding Percent}" Maximum="100"
+                    <ProgressBar Grid.Row="1" Grid.ColumnSpan="2" Height="5" Value="{Binding Percent, Mode=OneWay}" Maximum="100"
                                  Margin="0,6,0,0" Foreground="{DynamicResource TokenInput}" Background="{DynamicResource NeutralBg}"
                                  BorderThickness="0" Focusable="False" IsHitTestVisible="False" />
                   </Grid>
