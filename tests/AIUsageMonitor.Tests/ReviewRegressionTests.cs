@@ -3,6 +3,9 @@ using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
 using AIUsageMonitor.Core;
 using AIUsageMonitor.Core.Parsing;
 using AIUsageMonitor.Services;
@@ -354,5 +357,93 @@ public class ReviewRegressionTests
         collector.UpdateAuthentication(Data(0, T0), false);
         Assert.Equal(ClaudeCollector.AuthState.Healthy, collector.DirectAuthState);
         Assert.Null(collector.DirectQueryProblem);
+    }
+
+    [Fact]
+    public void PlacePopup_preserves_SizeToContent_when_content_grows_across_reopens_and_while_visible()
+    {
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            Window? w = null;
+            try
+            {
+                w = new Window
+                {
+                    Width = 436,
+                    SizeToContent = SizeToContent.Height,
+                    WindowStyle = WindowStyle.None,
+                    AllowsTransparency = true,
+                    ResizeMode = ResizeMode.NoResize,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Opacity = 0,
+                };
+                var border = new Border { Margin = new Thickness(12) };
+                var grid = new Grid { Margin = new Thickness(16, 14, 16, 16) };
+                grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+                var sp = new StackPanel();
+                var banner = new Border { Height = 50, Visibility = Visibility.Collapsed };
+                var liveExtra = new Border { Height = 40, Visibility = Visibility.Collapsed };
+                sp.Children.Add(banner);
+                sp.Children.Add(new Border { Height = 300 });
+                sp.Children.Add(liveExtra);
+                var sv = new ScrollViewer { Content = sp, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+                Grid.SetRow(sv, 0);
+                var footer = new Border { Height = 40 };
+                Grid.SetRow(footer, 1);
+                grid.Children.Add(sv);
+                grid.Children.Add(footer);
+                border.Child = grid;
+                w.Content = border;
+
+                static void Pump(Dispatcher d)
+                {
+                    var frame = new DispatcherFrame();
+                    d.BeginInvoke(DispatcherPriority.ApplicationIdle, () => frame.Continue = false);
+                    Dispatcher.PushFrame(frame);
+                }
+
+                NativeUi.PlacePopup(w, 100, 100);
+                w.Show();
+                NativeUi.PlacePopup(w, 100, 100);
+                Pump(dispatcher);
+                var initialHeight = w.ActualHeight;
+                Assert.True(initialHeight >= 350, $"Unexpected initial height {initialHeight}");
+
+                // Hide -> content grows -> reopen: height must expand rather than clip footer
+                w.Hide();
+                Pump(dispatcher);
+                banner.Visibility = Visibility.Visible;
+                NativeUi.PlacePopup(w, 100, 100);
+                w.Show();
+                NativeUi.PlacePopup(w, 100, 100);
+                Pump(dispatcher);
+                Assert.True(w.ActualHeight >= initialHeight + 45,
+                    $"Expected popup to grow after reopen with banner (was {initialHeight}, got {w.ActualHeight})");
+                Assert.True(footer.TranslatePoint(new Point(0, footer.ActualHeight), w).Y <= w.ActualHeight + 0.5);
+
+                // Grow while visible: SizeToContent must still resize HWND
+                var withBannerHeight = w.ActualHeight;
+                liveExtra.Visibility = Visibility.Visible;
+                Pump(dispatcher);
+                Assert.True(w.ActualHeight >= withBannerHeight + 35,
+                    $"Expected popup to grow while visible (was {withBannerHeight}, got {w.ActualHeight})");
+                Assert.True(footer.TranslatePoint(new Point(0, footer.ActualHeight), w).Y <= w.ActualHeight + 0.5);
+            }
+            catch (Exception ex) { failure = ex; }
+            finally
+            {
+                try { w?.Close(); } catch { }
+                dispatcher.InvokeShutdown();
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(15)), "WPF STA test timed out");
+        if (failure != null) throw new Exception("WPF PlacePopup regression failed", failure);
     }
 }

@@ -39,28 +39,24 @@ public static class NativeUi
             && mi.rcWork.Right == mi.rcMonitor.Right && mi.rcWork.Bottom == mi.rcMonitor.Bottom ? 56 : 0;
         popup.MaxHeight = Math.Max(1, (mi.rcWork.Bottom - mi.rcWork.Top - autoHideGap) / scale);
         popup.MaxWidth = Math.Max(1, (mi.rcWork.Right - mi.rcWork.Left - autoHideGap) / scale);
+
+        // Window.Measure()를 직접 호출하거나 SWP_NOSIZE 없이 SetWindowPos를 호출하면
+        // WPF SizeToContent="Height"의 자동 리사이즈가 멈춰 내용 증가 시 하단이 잘린다.
+        // 크기 결정은 WPF에 맡기고 여기서는 실제 HWND 크기를 읽어 위치만 고정한다.
+        if (popup.IsVisible) popup.UpdateLayout();
         var dipW = Math.Min(popup.Width, popup.MaxWidth);
-        popup.Measure(new Size(dipW, popup.MaxHeight));
-        var dipH = Math.Min(popup.DesiredSize.Height, popup.MaxHeight);
         var w = (int)Math.Ceiling(dipW * scale);
-        var h = (int)Math.Ceiling(dipH * scale);
-        const uint noSize = 0x0001, noActivate = 0x0010, noZOrder = 0x0004;
-        var flags = noActivate | noZOrder;
-        if (popup.IsVisible)
+        var h = 0;
+        if (GetWindowRect(hwnd, out var actual) && actual.Right > actual.Left && actual.Bottom > actual.Top)
         {
-            // WPF sizes the visible window after content/DPI changes. Anchor its measured HWND without resizing it again.
-            popup.UpdateLayout();
-            if (GetWindowRect(hwnd, out var actual))
-            {
-                w = actual.Right - actual.Left;
-                h = actual.Bottom - actual.Top;
-                flags |= noSize;
-            }
+            w = actual.Right - actual.Left;
+            h = actual.Bottom - actual.Top;
         }
+        const uint noSize = 0x0001, noActivate = 0x0010, noZOrder = 0x0004;
         var (x, y) = ComputePopupPosition(cursorX, cursorY,
             new PixelRect(mi.rcMonitor.Left, mi.rcMonitor.Top, mi.rcMonitor.Right, mi.rcMonitor.Bottom),
             new PixelRect(mi.rcWork.Left, mi.rcWork.Top, mi.rcWork.Right, mi.rcWork.Bottom), w, h, margin: 0);
-        SetWindowPos(hwnd, IntPtr.Zero, x, y, w, h, flags);
+        SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0, noSize | noActivate | noZOrder);
     }
 
     public static (int x, int y) CursorPosition()
