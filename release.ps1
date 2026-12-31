@@ -79,6 +79,10 @@ if ($Upload) {
         } else { $argsList += '--generate-notes' }
         & $gh.Source @argsList
         if ($LASTEXITCODE -ne 0) { throw "gh release create 실패 ($LASTEXITCODE)" }
+        # GitHub Release 업로드 완료 후 로컬에 쌓이는 대용량 빌드 산출물 자동 정리
+        Remove-Item (Join-Path $root 'dist') -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item (Join-Path $root 'artifacts\publish') -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host '업로드 완료: 로컬 dist 및 artifacts\publish 정리 완료'
     } finally {
         if ($notesFile) { Remove-Item $notesFile -Force -ErrorAction SilentlyContinue }
     }
