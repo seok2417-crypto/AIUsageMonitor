@@ -204,7 +204,7 @@ public sealed class UsageMonitor : IAsyncDisposable
                 if (rt.SuspendCount > 0 || rt.InFlight != null) continue;
                 if (manual && now - rt.LastStartUtc < ManualMinGap) continue;
             }
-            started |= StartRefresh(rt, now);
+            started |= StartRefresh(rt, now, bypassBackoff: manual);
         }
         return started;
     }
@@ -271,7 +271,7 @@ public sealed class UsageMonitor : IAsyncDisposable
         StartRefresh(rt, DateTimeOffset.UtcNow, remoteRecheck: true);
     }
 
-    bool StartRefresh(Runtime rt, DateTimeOffset now, bool localOnly = false, bool remoteRecheck = false)
+    bool StartRefresh(Runtime rt, DateTimeOffset now, bool localOnly = false, bool remoteRecheck = false, bool bypassBackoff = false)
     {
         long seq;
         CancellationTokenSource reqCts;
@@ -292,7 +292,11 @@ public sealed class UsageMonitor : IAsyncDisposable
                 // A local statusline event can update the display during a cooldown without allowing another remote request.
                 if (rt.State.Current.RetryError == CollectErrorKind.RateLimited && rt.State.Current.NextRetryUtc is DateTimeOffset limit)
                     retryAt = Max(retryAt ?? limit, limit);
-                if (retryAt is DateTimeOffset retry && now < retry) return false;
+                // 수동 새로고침은 429(RateLimited)와 Claude 미갱신 인증 오류를 제외한 일반/Codex 인증 백오프를 즉시 풀어 재시도한다.
+                var canBypass = bypassBackoff
+                    && rt.State.Current.RetryError != CollectErrorKind.RateLimited
+                    && !(rt.Collector.Provider == ProviderId.Claude && rt.State.Current.RetryError == CollectErrorKind.AuthRequired);
+                if (!canBypass && retryAt is DateTimeOffset retry && now < retry) return false;
                 if (!remoteRecheck && now < ClaudeDirectAllowedAt(rt)) return false;
                 rt.LastStartUtc = now;
                 rt.NextDueUtc = now + IntervalFor(rt); // 실패 시 아래에서 백오프로 덮어쓴다.

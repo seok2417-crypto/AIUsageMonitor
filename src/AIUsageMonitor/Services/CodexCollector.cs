@@ -114,9 +114,12 @@ public sealed class CodexCollector : IUsageCollector
         catch (JsonRpcException ex)
         {
             Log.Warn($"Codex JSON-RPC 오류 code={ex.Code}");
+            if (IsAuthErrorMessage(ex.Message))
+            {
+                await ResetServerAsync();
+                return CollectResult.Fail(CollectErrorKind.AuthRequired, "Codex 로그인이 만료되었습니다. Codex 앱 또는 CLI(codex login)에서 다시 로그인해 주세요.", SourceKind.CodexAppServer);
+            }
             var m = ex.Message.ToLowerInvariant();
-            if (m.Contains("401") || m.Contains("403") || m.Contains("unauthorized") || m.Contains("login") || m.Contains("auth"))
-                return CollectResult.Fail(CollectErrorKind.AuthRequired, "Codex 로그인이 만료되었습니다. Codex 앱에서 다시 로그인해 주세요.", SourceKind.CodexAppServer);
             if (m.Contains("429") || m.Contains("too many") || m.Contains("rate limit"))
                 return CollectResult.Fail(CollectErrorKind.RateLimited, "요청이 많아 잠시 후 다시 확인합니다.", SourceKind.CodexAppServer);
             return CollectResult.Fail(CollectErrorKind.Server, "Codex 서버에서 한도를 가져오지 못했습니다.", SourceKind.CodexAppServer);
@@ -152,6 +155,17 @@ public sealed class CodexCollector : IUsageCollector
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try { await ResetServerAsync().ConfigureAwait(false); }
         finally { _gate.Release(); }
+    }
+
+    internal static bool IsAuthErrorMessage(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        var m = message.ToLowerInvariant();
+        return m.Contains("401") || m.Contains("403") || m.Contains("unauthorized")
+            || m.Contains("login") || m.Contains("auth")
+            || m.Contains("token_revoked") || m.Contains("revoked")
+            || m.Contains("sign in") || m.Contains("log out")
+            || m.Contains("refresh token") || m.Contains("access token");
     }
 
     async Task ResetServerAsync()

@@ -446,4 +446,64 @@ public class ReviewRegressionTests
         Assert.True(thread.Join(TimeSpan.FromSeconds(15)), "WPF STA test timed out");
         if (failure != null) throw new Exception("WPF PlacePopup regression failed", failure);
     }
+
+    [Theory]
+    [InlineData("Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.", true)]
+    [InlineData("401 Unauthorized: token_revoked", true)]
+    [InlineData("403 Forbidden", true)]
+    [InlineData("500 Internal Server Error", false)]
+    [InlineData("upstream gateway timeout", false)]
+    public void Codex_auth_error_detection_catches_revoked_refresh_token_without_false_positives(string message, bool expected)
+    {
+        Assert.Equal(expected, CodexCollector.IsAuthErrorMessage(message));
+    }
+
+    [Theory]
+    [InlineData(CollectErrorKind.Server, false)]
+    [InlineData(CollectErrorKind.AuthRequired, false)]
+    [InlineData(CollectErrorKind.Network, false)]
+    [InlineData(CollectErrorKind.RateLimited, true)]
+    public void Restore_clears_non_rate_limit_backoff_for_Codex_so_restart_rechecks_immediately(CollectErrorKind error, bool keepRetry)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddMinutes(30);
+        var sm = new ProviderStateMachine(ProviderSnapshot.Empty(ProviderId.Codex, SourceStatus.Loading));
+        sm.Restore(new ProviderSnapshot
+        {
+            Provider = ProviderId.Codex,
+            Status = error == CollectErrorKind.RateLimited ? SourceStatus.RateLimited : SourceStatus.Failed,
+            NextRetryUtc = deadline,
+            RetryError = error,
+            Windows = [new UsageWindow { Id = "codex:primary", DisplayName = "5시간 한도", UsedPercent = 10 }],
+            ObservedAtUtc = DateTimeOffset.UtcNow.AddHours(-2),
+        });
+        Assert.Equal(keepRetry ? deadline : (DateTimeOffset?)null, sm.Current.NextRetryUtc);
+    }
+
+    [Fact]
+    public async Task Manual_refresh_bypasses_Codex_server_and_auth_backoff_after_min_gap()
+    {
+        var calls = 0;
+        var collector = new Collector
+        {
+            Provider = ProviderId.Codex,
+            Read = () => Interlocked.Increment(ref calls) == 1
+                ? CollectResult.Fail(CollectErrorKind.Server, "server error", SourceKind.CodexAppServer)
+                : CollectResult.Ok(SourceKind.CodexAppServer, new AccountInfo { Key = "k" },
+                    [new UsageWindow { Id = "codex:primary", DisplayName = "5시간 한도", UsedPercent = 5 }],
+                    DateTimeOffset.UtcNow),
+        };
+        await using var monitor = new UsageMonitor([collector], () => new AppSettings { ShowCodex = true }, persist: false);
+
+        Assert.True(monitor.RefreshAll(manual: false));
+        await UntilAsync(() => monitor.Get(ProviderId.Codex).NextRetryUtc.HasValue);
+        Assert.Equal(1, Volatile.Read(ref calls));
+
+        // 자동/강제 비수동 새로고침은 백오프를 유지하지만, 최소 간격(ManualMinGap) 뒤 수동 새로고침은 백오프를 뚫고 즉시 재조회한다.
+        Assert.False(monitor.RefreshAll(manual: false));
+        await Task.Delay(UsageMonitor.ManualMinGap + TimeSpan.FromMilliseconds(200));
+        Assert.True(monitor.RefreshAll(manual: true));
+        await UntilAsync(() => monitor.Get(ProviderId.Codex).Status == SourceStatus.Ok);
+        Assert.Equal(2, Volatile.Read(ref calls));
+        Assert.Null(monitor.Get(ProviderId.Codex).NextRetryUtc);
+    }
 }

@@ -123,16 +123,12 @@ public sealed class ProviderStateMachine
     public void Restore(ProviderSnapshot cached)
     {
         if (!cached.HasData && cached.Status != SourceStatus.RateLimited && cached.RetryError != CollectErrorKind.RateLimited) return;
-        // Recheck the credentials at startup. For older snapshots the fallback stored only the error text.
-        var retryWasClaudeAuth = cached.Provider == ProviderId.Claude && (cached.RetryError == CollectErrorKind.AuthRequired ||
-            (cached.RetryError is null && (cached.Status == SourceStatus.AuthRequired ||
-                cached.Message?.StartsWith("계정 직접 조회 실패: Claude Code 로그인 토큰이 만료", StringComparison.Ordinal) == true ||
-                cached.Message?.StartsWith("계정 직접 조회 실패: Claude Code CLI 로그인이 없습니다", StringComparison.Ordinal) == true ||
-                cached.Message?.StartsWith("계정 직접 조회 실패: Claude 인증이 거부", StringComparison.Ordinal) == true)));
+        // 앱을 재시작하면 429(RateLimited) 대기 시각만 유지하고, 일반 오류·인증 만료 백오프는 풀어서 즉시 다시 확인한다.
         var retryError = cached.RetryError ?? (cached.Status == SourceStatus.RateLimited ? CollectErrorKind.RateLimited : (CollectErrorKind?)null);
+        var keepRetry = retryError == CollectErrorKind.RateLimited;
         Current = cached with { IsLastKnown = cached.HasData, IsRefreshing = false,
             Status = cached.HasData ? SourceStatus.Ok : SourceStatus.RateLimited, Message = cached.HasData ? null : cached.Message,
-            NextRetryUtc = retryWasClaudeAuth ? null : cached.NextRetryUtc, RetryError = retryWasClaudeAuth ? null : retryError };
+            NextRetryUtc = keepRetry ? cached.NextRetryUtc : null, RetryError = keepRetry ? retryError : null };
     }
 
     /// <summary>Status to display at <paramref name="nowUtc"/>: Ok data older than the source threshold becomes Stale.</summary>
